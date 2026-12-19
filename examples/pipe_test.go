@@ -16,7 +16,7 @@ import (
 func TestExample_NetPipe_StreamFraming(t *testing.T) {
 	t.Parallel()
 
-	// net.Pipe is an in-memory stream. Like TCP, it does NOT preserve message boundaries.
+	// The two endpoints share a byte stream. The length prefix marks each message.
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -26,8 +26,9 @@ func TestExample_NetPipe_StreamFraming(t *testing.T) {
 
 	msgs := [][]byte{
 		[]byte("hello"),
+		nil, // A zero length still puts a header on the stream.
 		[]byte("world"),
-		bytes.Repeat([]byte("A"), 300), // > 253 => extended length encoding
+		bytes.Repeat([]byte("A"), 300), // A 300-byte payload needs a three-byte header.
 	}
 
 	writeDone := make(chan error, 1)
@@ -47,8 +48,9 @@ func TestExample_NetPipe_StreamFraming(t *testing.T) {
 		writeDone <- nil
 	}()
 
+	// Reuse one buffer. A successful read stops at the next message boundary.
+	buf := make([]byte, 512)
 	for i, want := range msgs {
-		buf := make([]byte, len(want))
 		n, err := r.Read(buf)
 		if err != nil {
 			t.Fatalf("read[%d]: %v", i, err)
@@ -65,10 +67,8 @@ func TestExample_NetPipe_StreamFraming(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Sanity: no extra bytes should remain.
-	extra := make([]byte, 1)
-	n, err := r.Read(extra)
-	if err != io.EOF && err != nil {
+	// Only the closed stream yields EOF. The empty message returned (0, nil).
+	if n, err := r.Read(buf); n != 0 || err != io.EOF {
 		t.Fatalf("extra read: n=%d err=%v", n, err)
 	}
 }

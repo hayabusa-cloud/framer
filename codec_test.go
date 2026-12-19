@@ -9,7 +9,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
-	"runtime"
 	"testing"
 
 	fr "code.hybscloud.com/framer"
@@ -314,8 +313,20 @@ func TestDecoderFinishAndReset(t *testing.T) {
 	}
 }
 
+// AllocsPerRun limits the measurement to one processor. Leave the fixture
+// untouched during its warm-up so the measured call is the first use.
+func firstUseAllocs(run func()) float64 {
+	warmup := true
+	return testing.AllocsPerRun(1, func() {
+		if warmup {
+			warmup = false
+			return
+		}
+		run()
+	})
+}
+
 func TestCodecFreshAndSteadyAllocations(t *testing.T) {
-	var before, after runtime.MemStats
 	var header [fr.MaxHeaderSize]byte
 	wire := [...]byte{0xfe, 0, 2, 'o', 'k'}
 	bad := false
@@ -336,11 +347,8 @@ func TestCodecFreshAndSteadyAllocations(t *testing.T) {
 		_, err = fr.EncodeHeader(header[:], 65536, binary.NativeEndian)
 		bad = bad || err != nil
 	}
-	runtime.ReadMemStats(&before)
-	run()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh codec allocated %d objects", after.Mallocs-before.Mallocs)
+	if got := firstUseAllocs(run); got != 0 {
+		t.Fatalf("fresh codec allocated %v objects", got)
 	}
 	if got := testing.AllocsPerRun(1000, run); got != 0 {
 		t.Fatalf("steady allocations: %v", got)

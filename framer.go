@@ -2,39 +2,45 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package framer provides portable message framing over io.Reader and io.Writer.
+// Package framer preserves message boundaries over [io.Reader] and [io.Writer].
 //
-// Semantics and design:
-//   - Protocol adaptation: on stream transports such as TCP, framer adds a compact
-//     length prefix and preserves one message per completed read/write operation.
-//     On boundary-preserving transports such as SCTP, UDP, and WebSocket, framer
-//     is pass-through.
-//   - Packet-mode limit semantics: [Reader.Read] checks [WithReadLimit] after one
-//     transport read; oversized packets may return (n > limit, [ErrTooLong]), where n
-//     is the number of bytes copied from that packet. [Reader.WriteTo] and [Forwarder]
-//     use a sentinel byte to reject oversized packets before forwarding bytes.
-//   - Non-blocking first: [ErrWouldBlock] and [ErrMore] are control-flow signals,
-//     not failures. Prepared steady-state paths avoid allocations; underlying
-//     transports retain their own blocking behavior.
-//   - Performance contract: hot paths keep runtime validation minimal; callers are
-//     responsible for valid option and buffer usage plus operation-specific retry
-//     after ErrWouldBlock or ErrMore.
-//   - io interfaces: [Reader], [Writer], and [ReadWriter] implement standard io
-//     interfaces. BinaryStream retries follow the documented same-buffer and
-//     same-message rules; progress counts apply to each call.
-//   - Borrowed input: [Decoder] consumes received slices and returns [Chunk]
-//     views without payload copies. [EncodeHeader] writes framing metadata into
-//     caller-owned storage for output with an explicit I/O lifetime.
+// On a byte stream such as TCP, [Writer.Write] prefixes each message with
+// its payload length. [Reader.Read] uses that length to deliver one message
+// at a time, including empty messages. On transports that already deliver
+// one packet per operation, [SeqPacket] and [Datagram] pass packets through.
 //
-// Wire format (stream mode): a 1-byte header followed by optional extended length bytes
-// and then the payload. Let L be payload length in bytes:
-//   - 0 <= L <= 253: header[0] = L (no extended length)
-//   - 254 <= L <= 65535: header[0] = 0xFE; next 2 bytes encode L (configured byte order)
-//   - 65536 <= L <= 2^56-1: header[0] = 0xFF; next 7 bytes encode lower 56 bits of L
-//     in the configured byte order
+// # Resuming a message
 //
-// Maximum supported payload is 2^56-1; larger values produce [ErrTooLong].
-// A per-reader limit can be set via [WithReadLimit].
+// Count the payload bytes returned by each call before handling [ErrWouldBlock]
+// or [ErrMore]. A stream operation can span several calls. Retry with the same
+// reader and full buffer or the same writer and complete message. The stream
+// operation finishes on nil, even if the last call transferred zero bytes.
+// A packet writer that accepted a nonempty packet in full has finished with it,
+// even if it returned a control signal.
+//
+// Serialize access to each instance. The default [WithNonblock] policy
+// leaves the underlying transport's blocking behavior unchanged.
+//
+// # Choosing an interface
+//
+// Use [NewReader] and [NewWriter] for whole messages. [WithReadLimit] bounds
+// the payload size. For packets, [Reader.Read] checks the count after receipt,
+// while [Reader.WriteTo] and [Forwarder] reject oversized packets before output.
+//
+// Use [Decoder] when the caller already has the wire bytes. It returns
+// [Chunk] views into the input. [EncodeHeader] prepares a length prefix
+// in caller-owned storage. Neither operation copies the payload or waits.
+//
+// # Stream format
+//
+// The header precedes the payload. Extended lengths use big endian by
+// default. Both endpoints must agree on the byte order.
+//
+//	0 to 253          one byte holding the length
+//	254 to 65535      0xFE followed by a 16-bit length
+//	65536 to 2^56-1   0xFF followed by a 56-bit length
+//
+// Larger payloads produce [ErrTooLong].
 package framer
 
 import (
@@ -61,8 +67,8 @@ func NewWriter(w io.Writer, opts ...Option) io.Writer {
 
 // NewReadWriter returns an io.ReadWriter that reads and writes framed messages.
 //
-// The returned value shares one state machine for both directions and is intended
-// for coordinated use. Concurrent access requires caller synchronization.
+// Finish an operation, including any retries, before switching directions.
+// Use separate [NewReader] and [NewWriter] instances for independent directions.
 func NewReadWriter(r io.Reader, w io.Writer, opts ...Option) io.ReadWriter {
 	fr := newFramer(r, w, opts...)
 	return &ReadWriter{Reader: &Reader{fr: fr}, Writer: &Writer{fr: fr}}
@@ -108,35 +114,25 @@ type Reader struct{ fr *framer }
 // control signal. A nil error completes one message, including an empty one.
 func (r *Reader) Read(p []byte) (int, error) { return r.fr.read(p) }
 
-// WriteTo writes messages from r to dst until the source reaches EOF or returns
-// an error.
+// WriteTo writes message payloads to dst until EOF or another error.
+// It returns the number of payload bytes written to dst in this call
+// and treats source EOF as success.
 //
-// Semantics:
-//   - Stream (BinaryStream): transfers one framed message payload at a time from the
-//     underlying reader into dst. The payload bytes are written as-is; this method does
-//     not attempt to preserve or reconstruct framer wire format on the destination unless
-//     dst is itself a framer.Writer. It uses an internal reusable scratch buffer sized by
-//     the Reader's ReadLimit; when ReadLimit is zero, a conservative default cap is used
-//     (64KiB) and messages exceeding this cap result in ErrTooLong.
-//   - Packet (SeqPacket/Datagram): pass-through byte transfer for arbitrary dst.
-//     Partial dst writes resume from an internal byte cursor on the next WriteTo call.
-//     When dst is a framer packet Writer, whole-packet retry is used after zero-progress
-//     ErrWouldBlock/ErrMore. When dst is a framer stream Writer, same-message frame
-//     retry is used so the destination frame length remains stable. ReadLimit is checked
-//     post-read with one sentinel byte, so oversized packets are rejected before forwarding.
+// For an ordinary [io.Writer], WriteTo concatenates payloads and resumes
+// at the unwritten suffix. A *[Writer] or *[ReadWriter] destination keeps
+// message boundaries, including empty messages. A stream destination
+// resumes the same frame. A packet destination retries a whole packet
+// only after zero progress with [ErrWouldBlock] or [ErrMore].
 //
-// Non-blocking semantics: if the underlying reader or writer returns
-// iox.ErrWouldBlock or iox.ErrMore, WriteTo returns immediately with the progress
-// count and the same control signal. Retry WriteTo on the same Reader instance and
-// destination to resume the interrupted transfer. Short writes on dst are handled per
-// io.Writer contract. If a packet source returns bytes with an error, that source
-// error is reported after the admitted packet is emitted, even if write-side
-// suspension requires a later WriteTo call.
-// A packet source's (0, nil) is an empty message, preserved for framer
-// destinations; zero bytes with a non-nil source error do not form a message.
+// On either signal, retry WriteTo with the same Reader and destination.
+// If a packet arrives with data and an error, WriteTo forwards the admitted
+// packet before reporting the source error, even across a suspended write.
+// A packet read of (0, nil) supplies an empty message. A zero count with
+// an error supplies none.
 //
-// The returned count is bytes written to dst. A rejected oversized packet does
-// not add to the count.
+// WriteTo reuses a buffer sized by [WithReadLimit], defaulting to 64 KiB.
+// For packet input it reserves one extra byte to detect oversize packets.
+// Oversized messages return [ErrTooLong] without adding to the count.
 func (r *Reader) WriteTo(dst io.Writer) (int64, error) {
 	fr := r.fr
 	sink := classifyWriteToSink(dst)
@@ -288,13 +284,13 @@ type Writer struct{ fr *framer }
 // Datagram modes, Write passes p through as one transport packet and reports
 // io.ErrShortWrite if the destination accepts only a prefix.
 //
-// The returned count is bytes accepted from p during this call; BinaryStream
-// header bytes are not included. A successful finishing call can return zero
+// The count includes only bytes accepted from p during this call.
+// It excludes any BinaryStream header bytes. A successful finishing call can return zero
 // when an earlier call accepted the final payload bytes with a control signal.
 // In BinaryStream mode, if Write returns ErrWouldBlock or ErrMore,
-// retry Write on the same Writer instance with the same message length before
-// starting another message. An empty frame's header may already be written
-// before suspension; retry finishes that frame without another header.
+// pass the complete message to the same Writer again. It uses the original
+// length and skips the bytes already accepted. Retrying an empty frame
+// after its header was accepted finishes it without another header.
 // In packet modes, n == len(p) && n > 0 with ErrWouldBlock or ErrMore means the
 // packet was accepted; do not replay p. Empty packet output is accepted only
 // with nil error. If packet-mode Write returns ErrWouldBlock or ErrMore with
@@ -455,27 +451,20 @@ func emitWriteToMessage(fr *framer, sink writeToSink, msg []byte, sourceAfter er
 	}
 }
 
-// ReadFrom reads chunks from src and writes each chunk as a framed message.
+// ReadFrom writes each nonempty read from src as one message until EOF
+// or another error. It returns the number of source bytes admitted in this
+// call and treats source EOF as success. A read of (0, nil) returns
+// [io.ErrNoProgress] without emitting a message.
 //
-// Semantics:
-//   - Chunk-to-message: each positive-length chunk read from src is encoded
-//     as a single framed message and written via w.Write. This is efficient but does not
-//     preserve upstream application message boundaries. SeqPacket/Datagram output
-//     emits each chunk as a packet; it does not identify src as a packet source.
-//     A source (0, nil) returns io.ErrNoProgress without another read or an empty
-//     output message. Use a packet Reader or Forwarder to preserve empty input packets.
+// Read sizes determine the boundaries even for packet output. Use a packet
+// [Reader] or [Forwarder] to preserve input packets, including empty ones.
 //
-// Non-blocking semantics: if src.Read or the underlying writer returns
-// iox.ErrWouldBlock or iox.ErrMore, ReadFrom returns immediately with the
-// same control signal. Retry ReadFrom on the same Writer instance to resume the
-// interrupted message. Pure write-side resume calls can return n == 0 because
-// the pending bytes were already read from src and admitted to the Writer.
-//
-// The returned count is bytes read from src and admitted to this Writer. If
-// src.Read returns n > 0 with an error, the source error is reported after that
-// admitted chunk is emitted. If write-side ErrWouldBlock or ErrMore is observed
-// first, the source signal remains pending for a later ReadFrom call.
-// No heap allocations occur in the steady-state path.
+// On [ErrWouldBlock] or [ErrMore], resume ReadFrom with the same Writer
+// and source. The writer retains pending bytes in a reusable buffer and
+// counts them only once. A call that only drains output returns a zero count.
+// If src returns data and an error together, ReadFrom reports the source
+// error after writing that data, even if output suspends first.
+// The steady-state path allocates no heap storage.
 func (w *Writer) ReadFrom(src io.Reader) (int64, error) {
 	fr := w.fr
 	if hasReadFromControl(fr) {

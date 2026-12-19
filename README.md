@@ -1,83 +1,112 @@
-# framer — message boundaries over stream I/O
+# framer
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/framer.svg)](https://pkg.go.dev/code.hybscloud.com/framer)
 [![Benchmarks](https://github.com/hayabusa-cloud/framer/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/framer/actions/workflows/benchmarks.yml)
-[![Coverage Status](https://codecov.io/gh/hayabusa-cloud/framer/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/framer)
+[![Codecov](https://codecov.io/gh/hayabusa-cloud/framer/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/framer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Languages:** English | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
+Message framing for Go streams and packet transports.
 
-Portable message framing for Go. Preserve one-message-per-Read/Write over stream transports.
-
-Scope: message boundary preservation for stream transports.
+**English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
 ## Overview
 
-Byte-stream transports such as TCP, Unix streams and pipes do not preserve application message boundaries. Framer adds length prefixes so each completed read/write operation handles one message. A non-blocking operation may require several calls with retained state.
+`framer` is a Go package that preserves message boundaries over `io.Reader` and `io.Writer`.
 
-- Message boundary preservation for byte streams (TCP, Unix stream, pipes).
-- Pass-through on boundary-preserving transports (UDP, Unix datagram, WebSocket, SCTP).
-- Portable wire format; configurable byte order.
+If you send `"ping"` and then `"ok"` over TCP, the receiver might read `"pi"` first and `"ngok"` next. TCP preserves the order of the bytes. The application still needs a way to find the end of each message.
 
-## Protocol adaptation
+On a stream, `framer` puts the payload length before each message. This prefix and the payload form a *frame*. The reader can now stop after `"ping"` and leave `"ok"` for the next read. If I/O pauses halfway through a frame, the reader or writer remembers where to resume.
 
-- `BinaryStream` (stream transports: TCP, TLS-over-TCP, Unix stream, pipes): adds a length prefix; reads/writes whole messages.
-- `SeqPacket` (e.g., SCTP, WebSocket): pass-through; the transport already preserves boundaries.
-- `Datagram` (e.g., UDP, Unix datagram): pass-through; boundary already preserved.
-- For `Reader.Read`, packet modes are pass-through: `WithReadLimit` is checked after one receive, so an oversized packet may return `n > limit` with `ErrTooLong`; `n` is the bytes copied from that packet.
-- Packet-output paths retry whole packets only after zero-progress `ErrWouldBlock` / `ErrMore`; a fully accepted nonempty packet returned with `ErrWouldBlock` or `ErrMore` is not replayed, and partial packet writes are reported as `io.ErrShortWrite`.
+For transports that already deliver one packet at a time, `framer` preserves that boundary without adding a prefix.
 
-Select at construction time via `WithProtocol(...)` (read/write variants exist) or via transport helpers (see Options).
-
-## Wire format
-
-Compact variable-length length prefix, followed by payload bytes. Byte order for the extended length is configurable: `WithByteOrder`, or per-direction `WithReadByteOrder` / `WithWriteByteOrder`.
-
-## Frame data format
-
-The framing scheme used by `framer` is intentionally compact:
-
-- Header byte `H0` + optional extended length bytes.
-- Let `L` be the payload length in bytes.
-  - If `0 ≤ L ≤ 253` (`0x00..0xFD`): `H0 = L`. No extra length bytes.
-  - If `254 ≤ L ≤ 65535` (`0x0000..0xFFFF`): `H0 = 0xFE` and the next 2 bytes encode `L` as an unsigned 16‑bit integer in the configured byte order.
-  - If `65536 ≤ L ≤ 2^56-1`: `H0 = 0xFF` and the next 7 bytes carry `L` as a 56‑bit integer, laid out in the configured byte order.
-    - Big‑endian: bytes `[1..7]` are the big‑endian lower 56 bits of `L`.
-    - Little‑endian: bytes `[1..7]` are the little‑endian lower 56 bits of `L`.
-
-Limits and errors:
-- The maximum supported payload length is `2^56-1`; larger values result in `framer.ErrTooLong`.
-- When a read‑side limit is configured (`WithReadLimit`), lengths exceeding the limit fail with `framer.ErrTooLong`.
+Use [`NewReader` and `NewWriter`](#stream-messages) to receive and send whole messages. If your application already holds the incoming bytes, [`Decoder`](#decoding-borrowed-input) lets you process a message in pieces. A [`Forwarder`](#forwarding) can relay messages between transports with different framing rules.
 
 ## Installation
 
-Requires Go 1.27 or later.
+Use Go 1.27 or later.
 
-```shell
+```sh
 go get code.hybscloud.com/framer
 ```
 
+Run `go test -timeout=120s -run '^Example' -v .` from the module root to try the [retry](example_test.go) and [codec](codec_example_test.go) examples.
+
+## Stream messages
+
+The default `BinaryStream` mode works with TCP, TLS over TCP, Unix streams and pipes. A `bytes.Buffer` lets you inspect the same wire format in memory.
+
 ```go
-c1, c2 := net.Pipe()
-defer c1.Close()
-defer c2.Close()
+var wire bytes.Buffer
+w := framer.NewWriter(&wire)
+for _, msg := range []string{"ping", "ok"} {
+	if _, err := w.Write([]byte(msg)); err != nil {
+		panic(err)
+	}
+}
+fmt.Printf("%q\n", wire.Bytes())
+```
 
-w := framer.NewWriter(c1, framer.WithWriteTCP())
-r := framer.NewReader(c2, framer.WithReadTCP())
+The buffer now holds `"\x04ping\x02ok"`. Each length counts only the payload. Read both messages with a buffer large enough to hold either one.
 
-go func() { _, _ = w.Write([]byte("hello")) }()
-
+```go
+r := framer.NewReader(&wire)
 buf := make([]byte, 64)
+for range 2 {
+	n, err := r.Read(buf)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%d %q\n", n, buf[:n])
+}
+```
+
+This prints `4 "ping"` and `2 "ok"`. Even with 64 bytes available, each successful read stops at a message boundary. An empty message has a single zero byte on the wire and reads as `(0, nil)`.
+
+### Reading into a small buffer
+
+A stream reader checks the message length against two bounds. The read limit determines which messages you accept. The length of the slice you pass to `Read` determines what fits on this call.
+
+Here the buffer has room for eight bytes, but the first call exposes only two.
+
+```go
+src := strings.NewReader("\x04ping\x02ok")
+buf := make([]byte, 2, 8)
+r := framer.NewReader(src, framer.WithReadLimit(cap(buf)))
+
 n, err := r.Read(buf)
+if err == io.ErrShortBuffer {
+	buf = buf[:cap(buf)]
+	n, err = r.Read(buf)
+}
 if err != nil {
 	panic(err)
 }
-fmt.Printf("got: %q\n", buf[:n])
+fmt.Printf("%d %q\n", n, buf[:n])
 ```
 
-## Non-blocking usage
+The first call reads the header and returns `(0, io.ErrShortBuffer)`. The reader remembers the length and leaves the payload in `src`. After the slice expands, the second call reads the whole message and leaves the next frame intact. The program prints `4 "ping"`.
 
-For BinaryStream, keep `r`, the full `buf`, and an accumulated `received` count in connection state. Each event-loop service attempt performs one call:
+Setting `WithReadLimit(3)` would make the first call return `ErrTooLong`. A larger buffer cannot change that limit.
+
+### Reading and writing independently
+
+If a write needs to proceed while a read is paused, create `NewReader(conn)` and `NewWriter(conn)` separately. Each direction keeps its own position.
+
+The [pipe example](examples/pipe_test.go) pairs a reader and a writer over `net.Pipe`. For alternating requests and replies, [the echo example](examples/tcp_test.go) uses `NewReadWriter`. It shares framing state across directions, so finish one operation before switching. `NewPipe` also shares state between its two synchronous endpoints. Serialize access to each instance.
+
+## Resuming a stream
+
+A non-blocking operation may take several calls. Count `n` first, then check `err`. `framer.ErrWouldBlock` and `framer.ErrMore` are the same signals as in [`iox`](https://pkg.go.dev/code.hybscloud.com/iox).
+
+| Result | Next action |
+|---|---|
+| `nil` | Finish the current message, even if this call added zero bytes. |
+| `ErrWouldBlock` | Keep the operation and resume when the transport is ready. |
+| `ErrMore` | Continue the same operation as input and your work budget allow. More input may have to arrive first. |
+
+### Completing a read
+
+Keep `r`, the full `buf` and a running count `received` with the connection. Each turn of the event loop makes one attempt. The loop handles any signal returned by this code.
 
 ```go
 n, err := r.Read(buf)
@@ -87,232 +116,218 @@ if err != nil {
 }
 process(buf[:received])
 received = 0
+return nil
 ```
 
-On `ErrWouldBlock` or `ErrMore`, retain that state and return control to the scheduler. Resume the same buffer under the input/readiness and work-budget policy. Process the full message only on nil error, including empty messages. `n` counts newly copied payload bytes in this call; a finishing call can return zero.
+In the [read example](example_test.go), two calls each copy two bytes and return `ErrWouldBlock`. The third returns `(0, nil)`. The message is `buf[:4]`, or `"ping"`. Finish using those bytes before reusing the buffer.
 
-## Borrowed BinaryStream codec
+### A write across four calls
 
-Use `Decoder` for bytes already received into caller-owned buffers. Its zero
-value selects big endian and the wire maximum; `NewDecoder(order, limit)`
-accepts nil or standard byte orders, with zero limit meaning the wire maximum.
+On a stream, pass the **complete message** to the same writer on every retry. Suppose `msg` contains `"ping"` and the transport returns `ErrWouldBlock` each time its output buffer fills. Here is what four calls to `w.Write(msg)` send.
 
-`Decode(src)` returns consumed **wire bytes** and one `Chunk`: `Data` is a
-capacity-capped payload view, `Length` is the full payload length, and
-`Begin`/`End` mark message boundaries. It stops at the current message's end.
-Process the result and advance by consumed bytes; never replay them. Keep the
-backing valid while using `Data`; the decoder retains no input or payload.
+| Call | New bytes on the wire | Result | Payload total |
+|---|---|---|---|
+| 1 | `\x04` | `(0, ErrWouldBlock)` | 0 |
+| 2 | `"pi"` | `(2, ErrWouldBlock)` | 2 |
+| 3 | `"ng"` | `(2, ErrWouldBlock)` | 4 |
+| 4 | None | `(0, nil)` | 4 |
 
-`nil` ends one message. `ErrMore` reports incomplete-frame progress, possibly
-header-only; it does not promise more input. Empty input returns
-`ErrWouldBlock`; supply later input instead of polling. Call `Finish()` at
-input end to detect truncation. Failures persist until `Reset()`, which keeps
-configuration and requires a new stream or an established frame boundary.
+The first call sends only the header. The writer remembers that progress even for an empty frame. Here the fourth call completes the message without writing another byte.
 
-`EncodeHeader` writes only the shortest header into supplied storage; errors
-leave it unchanged. Both operations avoid payload copies, heap allocation and
-waiting. The caller controls service budgets and buffer lifetimes.
+Keep the message unchanged until `nil`. The writer tracks the length and offset, so it cannot detect a different message of the same length. [Compare stream and packet retries](agents/retry.md).
+
+## Packet transports
+
+Choose `Datagram` for UDP or Unix datagrams and `SeqPacket` for a message-oriented SCTP or WebSocket adapter. The underlying interface must preserve one packet per operation. Both modes pass the payload through unchanged.
+
+- A packet read of `(0, nil)` delivers an empty packet. Zero bytes with an error deliver none. Provide enough space for a whole packet because the transport may discard any excess.
+- On `ErrWouldBlock` or `ErrMore` with zero bytes written, retry the whole packet, including an empty one. Empty output succeeds only with `nil`.
+- With either signal, `n == len(p) && n > 0` means the packet was accepted. Move on to the next packet when ready. A partial packet write returns `io.ErrShortWrite`. Sending the suffix would create a second packet.
+
+For example, with `WithReadLimit(4)`, a four-byte receive buffer can hide a truncated fifth byte. If the transport reports the number of bytes copied, pass a five-byte buffer to `Read`. A result of `(5, ErrTooLong)` tells you to discard the packet. The next read starts a new packet.
+
+## Decoding borrowed input
+
+Use `Decoder` when you already have the stream bytes. Each call returns at most one `Chunk` and stops at the current message boundary. The count `n` includes both header and payload bytes. Advance the input by `n` even when the chunk contains less data. The following loop prints the count, payload, `Begin` and `End` for each call.
 
 ```go
+var d framer.Decoder
+for _, input := range [][]byte{{4, 'p', 'i'}, {'n', 'g', 2, 'o', 'k'}} {
+	for len(input) > 0 {
+		n, chunk, err := d.Decode(input)
+		input = input[n:]
+		fmt.Printf("%d %q %t %t\n", n, chunk.Data, chunk.Begin, chunk.End)
+		if err != nil && err != framer.ErrMore {
+			panic(err)
+		}
+	}
+}
+if err := d.Finish(); err != nil {
+	panic(err)
+}
+```
+
+```text
+3 "pi" true false
+2 "ng" false true
+3 "ok" true true
+```
+
+The first call consumes the length and `"pi"`. The second consumes just `"ng"`, leaving the next frame in the same slice. `Chunk.Length` gives the full payload length. `Begin` marks a validated header and `End` completes the message with `nil`. An empty message sets both flags.
+
+- `Chunk.Data` is a read-only view of the input with capacity equal to its length. Keep the backing bytes unchanged while using the view. The decoder retains no input. Copy data you need beyond the buffer's lifetime.
+- `ErrMore` means the decoder consumed bytes in an incomplete frame. A partial header can produce no chunk. Empty input on a live decoder returns `ErrWouldBlock`. Supply new bytes when available.
+- At the end of the stream, call `Finish` after consuming the last input bytes. It returns `io.ErrUnexpectedEOF` for a partial frame. After a clean finish, `Decode` returns `io.EOF`. Failures persist until `Reset`, which preserves configuration. Restart only on a new stream or at a known boundary.
+
+In the example, if the stream ends after `"pi"`, the decoder has already returned those two bytes. `Finish` then reports `io.ErrUnexpectedEOF`. If a change requires a complete message, wait for `End` before applying it.
+
+## Wire format
+
+`BinaryStream` uses the shortest header for a payload of `L` bytes. Extended lengths use big endian by default. Both peers must agree on the byte order.
+
+| Payload bytes | Header | Size |
+|---|---|---|
+| 0 ≤ L ≤ 253 | `L` | 1 byte |
+| 254 ≤ L ≤ 65535 | `0xFE` followed by `L` as an unsigned 16-bit integer | 3 bytes |
+| 65536 ≤ L < 2⁵⁶ | `0xFF` followed by `L` as an unsigned 56-bit integer | 8 bytes |
+
+For output in separate buffers, `EncodeHeader` writes just the prefix. For a 300-byte payload this prints `fe012c`.
+
+```go
+payload := make([]byte, 300)
 var header [framer.MaxHeaderSize]byte
 n, err := framer.EncodeHeader(header[:], uint64(len(payload)), nil)
 if err != nil {
-    return err
+	panic(err)
 }
-// Send header[:n] followed by payload; retain both until I/O releases them.
+fmt.Printf("%x\n", header[:n])
 ```
 
-See the [incremental decoding example](codec_example_test.go).
+Send `header[:n]` followed by `payload`. Keep both buffers valid until I/O releases them. On error the header storage stays unchanged. `Decode` and `EncodeHeader` perform no I/O, heap allocation or payload copies.
 
-## Options
+To check that both peers agree on byte order, send a 300-byte message. Its header is `fe 01 2c` in big endian and `fe 2c 01` in little endian. A short message like `"ping"` has a one-byte header, so it cannot reveal a mismatch.
 
-- `WithProtocol(proto Protocol)`: choose `BinaryStream`, `SeqPacket`, or `Datagram` (read/write variants available).
-- Byte order: `WithByteOrder`, or `WithReadByteOrder` / `WithWriteByteOrder`.
-- `WithReadLimit(n int)`: cap maximum message payload size when reading; `Reader.Read` enforces it post-read in packet modes and may return `n > limit` with `ErrTooLong`.
-- `WithRetryDelay(d time.Duration)`: configure zero-progress `ErrWouldBlock` policy; a negative value returns `ErrWouldBlock` immediately, zero yields and retries, and a positive value sleeps for `d` before retrying. Positive underlying byte progress bypasses this wait policy; header-only progress can still return a zero payload count. Related options: `WithNonblock()` / `WithBlock()`.
+The zero value of `Decoder` uses big endian and the wire maximum of 2⁵⁶−1 bytes. `NewDecoder(order, limit)` and `EncodeHeader` accept only `nil` (big endian), `binary.BigEndian`, `binary.LittleEndian` or `binary.NativeEndian`. A zero decoder limit selects the wire maximum.
 
-Transport helpers (presets):
-- `WithReadTCP` / `WithWriteTCP` (BinaryStream, network‑order BigEndian)
-- `WithReadUDP` / `WithWriteUDP` (Datagram, BigEndian)
-- `WithReadWebSocket` / `WithWriteWebSocket` (SeqPacket, BigEndian)
-- `WithReadSCTP` / `WithWriteSCTP` (SeqPacket, BigEndian)
-- `WithReadUnix` / `WithWriteUnix` (BinaryStream, BigEndian)
-- `WithReadUnixPacket` / `WithWriteUnixPacket` (Datagram, BigEndian)
-- `WithReadLocal` / `WithWriteLocal` (BinaryStream, native byte order)
+### A split header
 
-Everything else: see GoDoc: https://pkg.go.dev/code.hybscloud.com/framer
+Feed the frame with 300 payload bytes to a zero-value `Decoder` in pieces, followed by an empty frame. The decoder can announce the message length before any payload arrives.
 
-## Semantics Contract
+| Input to `Decode` | Bytes consumed | Event | Result |
+|---|---|---|---|
+| `fe 01` | 2 | None | `ErrMore` |
+| `2c` | 1 | `Begin`, `Length = 300` | `ErrMore` |
+| 300 payload bytes, then `00` | 300 | `End` | `nil` |
+| Remaining `00` | 1 | `Begin`, `End`, `Length = 0` | `nil` |
 
-### Packet mode note (`SeqPacket` / `Datagram`)
-
-- Packet mode preserves transport boundaries and does not split packets.
-- A packet source's `(0, nil)` completes an empty message; zero bytes with a source error do not form a message. Empty packet output is accepted only with `nil`; `(0, ErrWouldBlock)` / `(0, ErrMore)` remains pending.
-- `Reader.Read` enforces `WithReadLimit` after one packet read; transfer helpers use one sentinel byte to reject oversized packets before forwarding bytes.
-- Packet-preserving destinations retry the whole packet only after zero-progress `ErrWouldBlock` / `ErrMore`; a fully accepted nonempty packet returned with `ErrWouldBlock` or `ErrMore` is not replayed, and partial packet writes are boundary failures reported as `io.ErrShortWrite`.
-- `Reader.WriteTo` to an arbitrary `io.Writer` is a byte-copy transfer with suffix resume. When the destination is a `framer.Writer`, it uses the destination algebra: packet writers retry the whole packet after zero progress, and stream writers retry the same in-flight frame.
-- If a packet source returns `(n > 0, err)`, `Reader.WriteTo` emits the admitted packet before reporting `err`; write-side suspension keeps that source signal pending across retry.
-- Progress counts are operation-indexed: `Reader.Read` reports bytes copied into `p`, `Reader.WriteTo` reports bytes written to `dst`, `Writer.ReadFrom` reports bytes read from `src` and admitted to the writer state, and `Forwarder.ForwardOnce` reports progress in its current phase.
-
-### Retry discipline
-
-- `ErrWouldBlock` is readiness suspension, not failure; aggregate helpers may return a positive count when earlier loop steps made progress before suspension.
-- `ErrMore` preserves a live operation; it is not EOF and does not establish input availability. Process progress and resume under that operation's retry contract and the caller's work budget.
-- Retry `Reader.Read` after partial stream progress on the same `Reader` with the same buffer.
-- Retry `Writer.Write` after BinaryStream suspension on the same `Writer` with the same message length; BinaryStream header bytes are not included in `n`. An empty frame's header may already be written before suspension; retry finishes the same frame without another header. In packet modes, `n == len(p) && n > 0` with `ErrWouldBlock` or `ErrMore` means the packet was accepted, so do not replay `p`.
-- Retry `Reader.WriteTo` on the same `Reader` and same destination, `Writer.ReadFrom` on the same `Writer`, and `Forwarder.ForwardOnce` on the same `Forwarder`.
-
-### Performance contract
-
-- Hot paths keep runtime checks minimal for steady-state throughput.
-- Callers are responsible for valid option/buffer usage and operation-specific retry after `ErrWouldBlock` or `ErrMore`.
-
-### Error taxonomy
-
-| Error | Meaning | Caller action |
-|-------|---------|---------------|
-| `nil` | Operation completed successfully | Proceed; n reports progress in this call |
-| `io.EOF` | End of stream (no more messages) | Stop reading; normal termination |
-| `io.ErrUnexpectedEOF` | Stream ended mid-message (header or payload incomplete) | Treat as fatal; data corruption or disconnect |
-| `io.ErrShortBuffer` | Destination buffer too small for message payload | Retry with larger buffer |
-| `io.ErrShortWrite` | Destination accepted fewer bytes than provided | Retry or treat as fatal per context |
-| `io.ErrNoProgress` | Stream Reader or generic ReadFrom source returned `(0, nil)` on a non-empty buffer | Stop or delegate retry to the owner; framer does not spin on zero progress |
-| `framer.ErrWouldBlock` | No progress possible now without waiting | Retry later (after poll/event); `n` may be >0 |
-| `framer.ErrMore` | Same operation has more progress to deliver, distinct from EOF and readiness suspension | Process progress; resume under the operation's input and scheduling contract |
-| `framer.ErrTooLong` | Message exceeds a configured limit, transfer cap, or wire-format bound | Reject message; possibly fatal |
-| `framer.ErrInvalidArgument` | Nil reader/writer or invalid config | Fix configuration |
-
-### Outcome tables
-
-Reader/Writer counts below are per call, not cumulative message lengths. Sum counts across retries; nil can finish earlier progress with `n == 0`.
-
-**`Reader.Read(p []byte) (n int, err error)`** (BinaryStream mode)
-
-| Condition | n | err |
-|-----------|---|-----|
-| Complete message delivered | payload bytes copied this call; possibly 0 | `nil` |
-| `len(p) < payload length` | 0 | `io.ErrShortBuffer` |
-| Payload exceeds ReadLimit | 0 | `ErrTooLong` |
-| Underlying returns would-block | payload bytes copied this call; possibly 0 | `ErrWouldBlock` |
-| Underlying returns more | payload bytes copied this call; possibly 0 | `ErrMore` |
-| EOF at message boundary | 0 | `io.EOF` |
-| EOF mid-header or mid-payload | payload bytes copied this call; possibly 0 | `io.ErrUnexpectedEOF` |
-
-**`Writer.Write(p []byte) (n int, err error)`** (BinaryStream mode)
-
-| Condition | n | err |
-|-----------|---|-----|
-| Complete framed message emitted | payload bytes accepted this call; possibly 0 | `nil` |
-| Payload exceeds max (2^56-1) | 0 | `ErrTooLong` |
-| Underlying returns would-block | payload bytes accepted this call; possibly 0 | `ErrWouldBlock` |
-| Underlying returns more | payload bytes accepted this call; possibly 0 | `ErrMore` |
-
-**`Reader.WriteTo(dst io.Writer) (n int64, err error)`**
-
-| Condition | n | err |
-|-----------|---|-----|
-| All messages transferred until EOF | total payload bytes | `nil` |
-| Underlying reader returns would-block | payload bytes written | `ErrWouldBlock` |
-| Underlying reader returns more | payload bytes written | `ErrMore` |
-| dst returns would-block | payload bytes written | `ErrWouldBlock` |
-| Packet source exceeds ReadLimit before forwarding | bytes already written before that packet | `ErrTooLong` |
-| Message exceeds internal buffer (64KiB default) | bytes so far | `ErrTooLong` |
-| Stream ended mid-message | bytes so far | `io.ErrUnexpectedEOF` |
-
-**`Writer.ReadFrom(src io.Reader) (n int64, err error)`**
-
-| Condition | n | err |
-|-----------|---|-----|
-| All chunks encoded until src EOF | total bytes read from src | `nil` |
-| src returns `(0, nil)` | bytes admitted earlier in this call | `io.ErrNoProgress` |
-| src returns would-block | bytes read from src before the signal | `ErrWouldBlock` |
-| src returns more | bytes read from src before the signal | `ErrMore` |
-| Underlying writer returns would-block | bytes read from src and admitted before suspension; 0 on pure write-side resume | `ErrWouldBlock` |
-| Underlying writer returns more | bytes read from src and admitted before suspension; 0 on pure write-side resume | `ErrMore` |
-
-**`Forwarder.ForwardOnce() (n int, err error)`**
-
-| Condition | n | err |
-|-----------|---|-----|
-| One message fully forwarded | payload bytes accepted this call; possibly 0 | `nil` |
-| Packet source returns `(n > 0, io.EOF)` | payload bytes accepted this call; possibly 0 | `nil` (next call returns `io.EOF`) |
-| No more messages | 0 | `io.EOF` |
-| Source returns would-block | read bytes if no packet was emitted; packet-source `n > 0` is emitted first and returns payload bytes (write phase) | `ErrWouldBlock` |
-| Source returns more | read bytes if no packet was emitted; packet-source `n > 0` is emitted first and returns payload bytes (write phase) | `ErrMore` |
-| Write phase would-block | bytes written this call | `ErrWouldBlock` |
-| Write phase more | bytes written this call | `ErrMore` |
-| Stream message or required packet read capacity exceeds internal buffer | 0 | `io.ErrShortBuffer` |
-| Packet exceeds ReadLimit/default packet transfer cap before forwarding | bytes read from the packet, not forwarded | `ErrTooLong` |
-| Stream ended mid-message | bytes so far | `io.ErrUnexpectedEOF` |
-
-### Operation classification
-
-| Operation | Boundary behavior | Use case |
-|-----------|-------------------|----------|
-| `Reader.Read` | **Message-preserving**: one completed operation = one message; retries may be needed | Application-level message processing |
-| `Writer.Write` | **Message-preserving**: one completed operation = one message; retries may be needed | Application-level message sending |
-| `Reader.WriteTo` | **Byte transfer** to arbitrary writers; known `framer` destinations preserve packet/frame retry law | Efficient bulk transfer with suffix resume |
-| `Writer.ReadFrom` | **Chunking**: each src chunk becomes one message; packet output is whole-packet retry only after zero progress | Efficient bulk encoding; does NOT preserve upstream boundaries |
-| `Forwarder.ForwardOnce` | **Message-preserving relay**: decode one, re-encode one | Message-aware proxying with boundary preservation |
-
-### Blocking policy
-
-By default, framer is **non-blocking** (`WithNonblock()`): `ErrWouldBlock` is returned immediately.
-
-- `WithBlock()` or `WithRetryDelay(0)`: yield (`runtime.Gosched`) and retry zero-progress would-block
-- `WithRetryDelay(d > 0)`: sleep `d` and retry zero-progress would-block
-- Negative `RetryDelay` (default): return zero-progress `ErrWouldBlock` immediately
-- The policy does not wait on an underlying `ErrWouldBlock` result with positive byte progress. Public counts follow each operation's count contract; header-only progress can return zero. Resume the same operation as documented above.
-
-`WithNonblock()` disables framer's would-block retries. It does not make a blocking underlying transport non-blocking.
-
-`framer` uses `code.hybscloud.com/iox` control flow signals. `ErrWouldBlock` and `ErrMore` are aliases from `iox`, enabling direct integration with other `iox`-aware components (`iofd`, `takt`).
-
-## Fast paths
-
-`framer` implements stdlib copy fast paths to interoperate with `io.Copy`-style engines and `iox.CopyPolicy`:
-
-- `(*Reader).WriteTo(io.Writer)`: efficiently transfers framed message payloads to `dst`.
-  - Stream (`BinaryStream`): processes one framed message at a time and writes only the payload bytes to `dst`. If `ReadLimit == 0`, an internal default cap (64KiB) is used; messages larger than this cap return `framer.ErrTooLong`.
-  - Packet (`SeqPacket`/`Datagram`): pass-through byte transfer; sentinel-cap reads reject oversized packets before forwarding, and `n` counts bytes written to `dst`.
-  - Semantic write-side errors `framer.ErrWouldBlock` and `framer.ErrMore` are propagated unchanged with the progress count reflecting bytes written; packet-source errors returned with bytes are reported after the admitted packet is emitted.
-
-- `(*Writer).ReadFrom(io.Reader)`: chunk-to-message; each positive-length `Read` chunk from `src` is encoded as a single framed message.
-  - This is efficient but does not preserve application message boundaries from `src`.
-  - Packet output emits each chunk as one packet; it does not establish the input protocol. A source `(0, nil)` returns `io.ErrNoProgress` immediately without an empty output message.
-  - Semantic errors `framer.ErrWouldBlock` and `framer.ErrMore` are propagated unchanged; `n` counts bytes read from `src` and admitted to the writer state.
-
-Recommendation: prefer `iox.CopyPolicy` with a retry-aware policy (e.g., `PolicyRetry`) in non-blocking loops so `ErrWouldBlock` / `ErrMore` are handled explicitly.
-
-**Zero-allocation steady state**: After initial buffer allocation, `Forwarder` and `WriteTo` paths reuse internal buffers. No heap allocations occur per message in steady state.
-
-**Note on partial write recovery:** When using `iox.Copy` with non-blocking destinations, partial writes may occur. If the source does not implement `io.Seeker`, `iox.Copy` returns `iox.ErrNoSeeker` to prevent silent data loss. For non-seekable sources (e.g., network sockets), use `iox.CopyPolicy` with `PolicyRetry` for write-side semantic errors to ensure all read bytes are written before returning.
-
-The [benchmark guide](BENCHMARKS.md) shows how to measure frame rate, payload throughput and allocations for one or many peers.
+With `NewDecoder(nil, 256)`, the second call consumes `2c` and returns `ErrTooLong` without emitting `Begin`. The rejected payload still follows the header. Resetting the decoder at that position would interpret the first payload byte as a new header.
 
 ## Forwarding
 
-- Wire proxying (byte engines): use `iox.CopyPolicy` and standard `io` fast paths (`WriterTo`/`ReaderFrom`) when byte-level forwarding is acceptable and higher-level boundaries do not need preservation.
-- Message relay (preserve boundaries): use `framer.NewForwarder(dst, src, ...)` and call `ForwardOnce()` in your poll loop. It decodes exactly one framed message from `src` and re-encodes it as exactly one framed message to `dst`.
-  - Non-blocking semantics: retry the same `Forwarder` instance after `framer.ErrWouldBlock` or `framer.ErrMore`; packet-source `(n > 0, err)` is emitted before the source signal is reported, and write-side suspension keeps that source signal pending for the later retry on the same `Forwarder`.
-  - Limits: `io.ErrShortBuffer` when the internal buffer is too small for a stream message or required packet read capacity; `framer.ErrTooLong` when a packet exceeds `WithReadLimit` or the default packet transfer cap before forwarding.
-  - Zero‑alloc steady state after construction; the internal scratch buffer is reused per message.
-
-Message relay example:
+Use `NewForwarder(dst, src, ...)` to read a complete message and write it with the destination's framing. Construct the relay once.
 
 ```go
-fwd := framer.NewForwarder(dst, src, framer.WithReadTCP(), framer.WithWriteTCP())
+src := strings.NewReader("\x04ping\x02ok")
+var dst bytes.Buffer
+fwd := framer.NewForwarder(&dst, src, framer.WithReadTCP(), framer.WithWriteTCP())
 ```
 
-Construct the forwarder once. Each later service attempt uses the same instance and returns its control signal to the owner:
+Call `ForwardOnce` on the same relay for each attempt.
 
 ```go
-_, err := fwd.ForwardOnce()
+n, err := fwd.ForwardOnce()
+fmt.Printf("%d %q\n", n, dst.Bytes())
 return err
 ```
 
+The first call prints `4 "\x04ping"` and returns `nil`. The second appends the frame for `"ok"`. The next returns `io.EOF`. If a call pauses during input, `n` counts payload bytes read in that call. Once it reaches output, `n` counts bytes written instead. Adding the two phases would count some bytes twice.
+
+The two ends can use different transports. To relay this stream to a connected UDP socket, pass the socket as `dst` and replace `WithWriteTCP()` with `WithWriteUDP()`. The two messages become separate datagrams containing `"ping"` and `"ok"`. Pass the underlying endpoints directly so the relay handles the framing exactly once.
+
+## Transfers
+
+`NewReader` and `NewWriter` return standard Go interfaces. Their concrete types implement [`io.WriterTo` and `io.ReaderFrom`](https://pkg.go.dev/code.hybscloud.com/framer) for bulk transfers. Both treat source EOF as success. After either control signal, resume the same method with the same source and destination.
+
+| Method | What it transfers | Count per call |
+|---|---|---|
+| `Reader.WriteTo(dst)` | Concatenates payloads for an ordinary `io.Writer` and resumes at the unwritten suffix. A `*framer.Writer` or `*framer.ReadWriter` destination preserves messages, including empty ones, and uses its own retry rules. | Payload bytes written to `dst` |
+| `Writer.ReadFrom(src)` | Turns each nonempty source read into one message. The read sizes determine the boundaries, even on packet output. | Source bytes accepted into the writer. Draining pending output alone counts zero. |
+
+If the source supplies `"pi"` and `"ng"` in separate reads, `Writer.ReadFrom` produces two messages. If those bytes belong to one message, call `Write` once with `"ping"` or use `ForwardOnce` with an already framed source.
+
+### Preserving empty messages with `io.Copy`
+
+Copy the same three messages twice, first to an ordinary buffer and then to a framed writer. The middle message is empty.
+
+```go
+const input = "\x04ping\x00\x02ok"
+var plain, framed bytes.Buffer
+
+n, err := io.Copy(&plain, framer.NewReader(strings.NewReader(input)))
+if err != nil {
+	panic(err)
+}
+fmt.Printf("%d %q\n", n, plain.Bytes())
+
+dst := framer.NewWriter(&framed)
+n, err = io.Copy(dst, framer.NewReader(strings.NewReader(input)))
+if err != nil {
+	panic(err)
+}
+fmt.Printf("%d %q\n", n, framed.Bytes())
+```
+
+```text
+6 "pingok"
+6 "\x04ping\x00\x02ok"
+```
+
+Both calls count six payload bytes. The first output has no trace of the empty message. In the second, `\x00` marks its position between the two other frames. Pass `dst` directly. A wrapper that hides the concrete `*framer.Writer` makes `WriteTo` treat it as an ordinary byte destination.
+
+### Resuming a transfer
+
+If a packet arrives with data and an error, `WriteTo` and `ForwardOnce` forward the accepted packet before reporting the source error, even if output pauses first. `ReadFrom` does the same for accepted chunks. A final packet accompanied by `io.EOF` completes successfully in `ForwardOnce`, which reports EOF on the next call.
+
+`io.Copy` and `iox.CopyPolicy` prefer a source's `WriteTo` over a destination's `ReadFrom`. That method is responsible for retaining any pending data. In the generic byte-copy loop, returning a control signal after a partial write can lead to `iox.ErrNoSeeker` on a non-seekable source. To keep the unwritten suffix, start with `iox.CopyPolicy` and have the policy return `iox.PolicyRetry` for write-side signals.
+
+## Limits and errors
+
+`WithReadLimit(n)` sets a payload limit in bytes for positive `n`. Stream readers check the declared length before reading the payload. Packet readers check after receipt, so `Read` can return `n` above the limit with `ErrTooLong`.
+
+`WriteTo` and `ForwardOnce` use a 64 KiB payload buffer by default or the configured limit. For packet input, one extra byte detects an oversized packet before output. `WriteTo` excludes rejected bytes from its count. `ForwardOnce` can report them as bytes read.
+
+| Result | Meaning and recovery |
+|---|---|
+| `io.EOF` / `io.ErrUnexpectedEOF` | EOF between frames ends the stream cleanly. EOF inside a header or payload means the frame is truncated. |
+| `io.ErrShortBuffer` | Retry a stream `Read` with a larger buffer on the same reader. For `ForwardOnce` this means the relay buffer is too small. Set the size before the relay reads a header. |
+| `io.ErrShortWrite` | Check for a partial packet, a changed stream message length on retry or an invalid write count. |
+| `io.ErrNoProgress` | A stream read into a nonempty slice or a generic `ReadFrom` source returned `(0, nil)`. Check the source before retrying. |
+| `ErrTooLong` | Reject the message. It exceeds a configured limit, the wire maximum, or the default cap for `WriteTo` or packet forwarding. |
+| `ErrInvalidArgument` | Check the endpoint, codec byte order and decoder limit. |
+
+## Options
+
+`WithProtocol` and `WithByteOrder` set both directions. Use `WithReadProtocol`, `WithWriteProtocol`, `WithReadByteOrder` or `WithWriteByteOrder` to set one direction. Later options override earlier settings for the same field.
+
+| Transport | Read and write presets | Mode |
+|---|---|---|
+| TCP or Unix stream | `WithReadTCP` / `WithWriteTCP`, `WithReadUnix` / `WithWriteUnix` | `BinaryStream`, big endian |
+| Local stream | `WithReadLocal` / `WithWriteLocal` | `BinaryStream`, native byte order |
+| UDP or Unix packet socket | `WithReadUDP` / `WithWriteUDP`, `WithReadUnixPacket` / `WithWriteUnixPacket` | `Datagram` |
+| WebSocket or SCTP | `WithReadWebSocket` / `WithWriteWebSocket`, `WithReadSCTP` / `WithWriteSCTP` | `SeqPacket` |
+
+With the default policy, `WithNonblock()`, the framer returns `ErrWouldBlock` immediately. The underlying transport may still block. On `ErrWouldBlock` with zero progress, `WithBlock()` or `WithRetryDelay(0)` yields and retries. A positive delay sleeps before retrying and a negative delay returns immediately. Any underlying byte progress bypasses this wait, even if only header bytes moved and the payload count is zero.
+
+`WriteTo`, `ReadFrom` and `ForwardOnce` reuse their buffers and allocate no heap storage per message in steady state. See the [benchmark guide](BENCHMARKS.md) to measure completed messages, payload throughput and allocations.
+
+## Portability
+
+For messages that cross machines or go into files, agree on a fixed byte order. The default big-endian format works across architectures. Use `WithReadLocal()` and `WithWriteLocal()` only when both endpoints share the same native byte order.
+
+The [CI workflow](.github/workflows/ci.yml) runs tests on Linux, macOS and Windows and cross-compiles the tests for additional Linux architectures.
+
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT · [LICENSE](LICENSE)
 
 ©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
