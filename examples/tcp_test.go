@@ -16,50 +16,40 @@ import (
 func TestExample_TCP_StreamFramingAndEcho(t *testing.T) {
 	t.Parallel()
 
-	// A real TCP test (Listen/Dial) is inherently flaky on shared CI (ports, firewalls, timing).
-	// net.Pipe is a deterministic in-memory *stream* connection, which matches the "TCP binary stream"
-	// property that matters for framer: message boundaries are NOT preserved by the transport.
+	// Use TCP framing over an in-memory stream so the example needs no listener.
 	cClient, cServer := net.Pipe()
 	defer cClient.Close()
-	defer cServer.Close()
-
-	type serverResult struct {
-		err error
-	}
-	srvCh := make(chan serverResult, 1)
-
-	// Server: read 3 framed messages, echo each back as one framed message.
-	go func() {
-		rw := framer.NewReadWriter(cServer, cServer, framer.WithReadTCP(), framer.WithWriteTCP())
-
-		for i := 0; i < 3; i++ {
-			buf := make([]byte, 4096)
-			n, rerr := rw.Read(buf)
-			if rerr != nil {
-				srvCh <- serverResult{err: fmt.Errorf("server read[%d]: %w", i, rerr)}
-				return
-			}
-			payload := buf[:n]
-
-			if _, werr := rw.Write(payload); werr != nil {
-				srvCh <- serverResult{err: fmt.Errorf("server write[%d]: %w", i, werr)}
-				return
-			}
-		}
-
-		srvCh <- serverResult{err: nil}
-	}()
-
-	// Client: write each message and read its echo before sending the next one.
-	// net.Pipe is synchronous, so this schedule keeps both endpoints paired.
-	rw := framer.NewReadWriter(cClient, cClient, framer.WithReadTCP(), framer.WithWriteTCP())
 
 	msgs := [][]byte{
 		[]byte("hello over tcp"),
-		bytes.Repeat([]byte("B"), 260), // > 253 => extended length encoding in the frame
+		bytes.Repeat([]byte("B"), 260), // The two-byte length follows 0xFE.
 		[]byte("bye"),
 	}
 
+	// Read and write in turn because NewReadWriter shares framing state.
+	done := make(chan error, 1)
+	go func() {
+		defer cServer.Close()
+		rw := framer.NewReadWriter(cServer, cServer, framer.WithReadTCP(), framer.WithWriteTCP())
+		buf := make([]byte, 4096)
+		for i := range msgs {
+			n, err := rw.Read(buf)
+			if err != nil {
+				done <- fmt.Errorf("server read[%d]: %w", i, err)
+				return
+			}
+			// Echo only the current payload before reusing the buffer.
+			if _, err := rw.Write(buf[:n]); err != nil {
+				done <- fmt.Errorf("server write[%d]: %w", i, err)
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	// net.Pipe is synchronous. Read each echo before sending another request.
+	rw := framer.NewReadWriter(cClient, cClient, framer.WithReadTCP(), framer.WithWriteTCP())
+	buf := make([]byte, 4096)
 	for i, m := range msgs {
 		n, err := rw.Write(m)
 		if err != nil {
@@ -68,23 +58,21 @@ func TestExample_TCP_StreamFramingAndEcho(t *testing.T) {
 		if n != len(m) {
 			t.Fatalf("client write[%d]: n=%d want=%d", i, n, len(m))
 		}
-		buf := make([]byte, 4096)
 		n, err = rw.Read(buf)
 		if err != nil {
 			t.Fatalf("client read[%d]: %v", i, err)
 		}
-		got := buf[:n]
-		if !bytes.Equal(got, m) {
-			t.Fatalf("echo mismatch[%d]: got=%q want=%q", i, got, m)
+		if !bytes.Equal(buf[:n], m) {
+			t.Fatalf("echo mismatch[%d]: got=%q want=%q", i, buf[:n], m)
 		}
 	}
 
 	select {
-	case res := <-srvCh:
-		if res.err != nil {
-			t.Fatalf("server: %v", res.err)
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timeout waiting for server")
+		t.Fatal("timeout waiting for server")
 	}
 }

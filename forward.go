@@ -8,56 +8,21 @@ import (
 	"io"
 )
 
-// Forwarder relays framed messages from a source to a destination while
-// preserving message boundaries.
+// Forwarder relays one message at a time from src to dst. It reads a
+// complete payload before writing it with the destination's framing.
+// An empty frame or a packet read of (0, nil) forwards an empty message.
+// A packet read of zero bytes with an error supplies no message.
 //
-// Semantics (BinaryStream):
-//   - One call to ForwardOnce processes at most one logical message.
-//   - Two-phase state machine per message:
-//     1) Read a whole framed message payload from src into an internal buffer
-//     (non-blocking; may return early with partial progress and ErrWouldBlock
-//     or ErrMore).
-//     2) Write that same payload as exactly one framed message to dst
-//     (non-blocking; may return early with partial progress and ErrWouldBlock
-//     or ErrMore).
-//   - Returns (n, nil) when a whole message payload has been forwarded to dst.
-//   - Returns ErrWouldBlock or ErrMore when the current phase cannot continue
-//     without a later retry. The returned n is the current-phase progress and can
-//     be zero when that phase accepted no payload bytes.
-//   - Message boundaries are preserved: the destination sees exactly the same
-//     payload bytes as the source, encoded as one framed message on stream
-//     transports.
+// On [ErrWouldBlock] or [ErrMore], resume [Forwarder.ForwardOnce] on the
+// same instance. It keeps the current read, write or pending source error.
+// A stream write resumes the same frame, even after an empty frame's header
+// has been written. A packet write retries a whole packet only after zero
+// progress. Partial packet writes return [io.ErrShortWrite].
 //
-// Semantics (SeqPacket/Datagram):
-//   - Treats one packet as one message unit per call. Reads one packet from src
-//     and writes one message to dst. A source (0, nil) is an empty packet;
-//     zero bytes with a non-nil source error do not form a message.
-//   - If the packet source returns (n > 0, err), ForwardOnce forwards that packet
-//     before reporting err. A final (n > 0, io.EOF) packet is reported as nil
-//     after the packet is forwarded, and the next call reports io.EOF.
-//   - Destination packet writes are atomic: zero-progress ErrWouldBlock or ErrMore
-//     keeps the whole packet pending, while a partial packet write fails with
-//     io.ErrShortWrite rather than retrying a suffix as a second packet.
-//     Empty packet output completes only with nil error. An empty stream frame
-//     can suspend after its header is written; retry finishes that same frame.
-//   - Return counts follow the current ForwardOnce phase documented on
-//     [Forwarder.ForwardOnce].
-//
-// Limits and buffer sizing:
-//   - The internal payload buffer is allocated during construction based on
-//     read-side limit (WithReadLimit). If ReadLimit is zero, a conservative
-//     default (64KiB) is used. There are no heap allocations in the steady-state
-//     forwarding path.
-//   - If a stream message or required packet read capacity exceeds the internal
-//     buffer capacity, ForwardOnce returns io.ErrShortBuffer. Callers can construct
-//     a new Forwarder with a larger ReadLimit to accommodate larger messages.
-//   - If a packet exceeds ReadLimit, or exceeds the default packet transfer cap
-//     when ReadLimit is zero, ForwardOnce returns ErrTooLong before forwarding bytes.
-//
-// Retry rule:
-//   - On ErrWouldBlock or ErrMore, the caller must retry ForwardOnce on the same
-//     Forwarder instance. The instance may hold an in-flight write or a pending
-//     source signal that must remain ordered with the forwarded packet.
+// [NewForwarder] allocates a reusable payload buffer sized by [WithReadLimit]
+// or 64 KiB by default. Packet input reserves one extra byte. Forwarding
+// allocates no heap storage in steady state. Set the limit before reading
+// the stream. A new Forwarder cannot recover a header already consumed.
 type Forwarder struct {
 	// Read and write framers (directional state).
 	rr *framer // read-side state machine (uses rr.rd, rr.rpr)
@@ -93,19 +58,23 @@ func NewForwarder(dst io.Writer, src io.Reader, opts ...Option) *Forwarder {
 	return &Forwarder{rr: rr, ww: ww, buf: make([]byte, capHint)}
 }
 
-// ForwardOnce forwards at most one message.
+// ForwardOnce forwards at most one message. A nil error completes a
+// message. At the end of the input it returns [io.EOF].
 //
-// See Forwarder documentation for stream, packet, limit, and retry semantics.
+// The count measures payload bytes read during this call if it stops in
+// the read phase, or payload bytes written if it reaches the write phase.
+// A retry can finish with (0, nil). On [ErrWouldBlock] or [ErrMore],
+// call ForwardOnce again on the same Forwarder when ready.
 //
-// Return value n reflects progress in the current phase:
-//   - During the read phase, n is the number of payload bytes read into the
-//     internal buffer in this call.
-//   - During the write phase, n is the number of payload bytes written to dst
-//     in this call.
-//   - In packet mode, if the source returns n > 0 with an error, ForwardOnce
-//     emits that packet before reporting the source error. If write-side
-//     suspension happens first, the source error remains pending for a later
-//     ForwardOnce call on the same Forwarder.
+// If a packet arrives with data and an error, ForwardOnce reports the
+// source error after forwarding the admitted packet, even across a
+// suspended write. A final packet with [io.EOF] completes with nil and
+// the next call reports [io.EOF].
+//
+// Exceeding [WithReadLimit] returns [ErrTooLong] before output. With no
+// configured limit, the same applies to packets over 64 KiB. The count
+// can include bytes read from a rejected packet. A stream payload or
+// required packet read size beyond the buffer returns [io.ErrShortBuffer].
 func (f *Forwarder) ForwardOnce() (n int, err error) {
 	if f.state == 0 && f.sourceAfter != nil {
 		after := f.sourceAfter

@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
-	"runtime"
 	"testing"
 
 	fr "code.hybscloud.com/framer"
@@ -151,12 +150,8 @@ func TestStreamAndForwarderFreshAndSteadyAllocations(t *testing.T) {
 			bad = bad || n != size || err != nil
 		}
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	run()
-	runtime.ReadMemStats(&after)
-	if after.Mallocs != before.Mallocs {
-		t.Fatalf("fresh hot operations allocated %d objects", after.Mallocs-before.Mallocs)
+	if got := firstUseAllocs(run); got != 0 {
+		t.Fatalf("fresh hot operations allocated %v objects", got)
 	}
 	if got := testing.AllocsPerRun(1000, run); got != 0 {
 		t.Fatalf("steady hot allocations: %v", got)

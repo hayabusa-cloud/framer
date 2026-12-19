@@ -1,83 +1,112 @@
-# framer — ストリーム I/O 上のメッセージ境界
+# framer
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/framer.svg)](https://pkg.go.dev/code.hybscloud.com/framer)
 [![Benchmarks](https://github.com/hayabusa-cloud/framer/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/framer/actions/workflows/benchmarks.yml)
-[![Coverage Status](https://codecov.io/gh/hayabusa-cloud/framer/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/framer)
+[![Codecov](https://codecov.io/gh/hayabusa-cloud/framer/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/framer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**言語 / Languages:** [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | 日本語 | [Français](README.fr.md)
+Go のバイトストリームとパケット通信でメッセージの境界を保ちます。
 
-Go 向けのポータブルなメッセージ・フレーミング。ストリーム系トランスポート上で「1 回の `Read` / `Write` = 1 メッセージ」を保ちます。
-
-対象範囲：ストリーム系トランスポートにおけるメッセージ境界の保持。
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
 ## 概要
 
-TCP、Unix stream、pipe などのバイトストリームはアプリケーションのメッセージ境界を保持しません。Framer は長さのプレフィックスを付け、完了した読み書き操作が一つのメッセージに対応するようにします。ノンブロッキング操作では状態を保持して複数回呼び出す場合があります。
+`framer` は、`io.Reader` と `io.Writer` を使ったデータの送受信でメッセージの境界を保つ Go パッケージです。
 
-- バイトストリーム（TCP、Unix stream、pipe）のメッセージ境界保持。
-- 境界を保持するトランスポート（UDP、Unix datagram、WebSocket、SCTP）ではパススルー。
-- ポータブルなワイヤ形式；バイトオーダは設定可能。
+TCP で `"ping"`、`"ok"` の順に送信しても、受信側では最初に `"pi"`、次に `"ngok"` と読めることがあります。TCP はバイトの順序を保ちますが、どこでメッセージが区切られるかを知っているのはアプリケーションだけです。
 
-## プロトコル適応
+そこで `framer` は、ストリームにメッセージを書き込む際に、先頭にデータ本体の長さを付けます。この長さを表すヘッダーとデータ本体（ペイロード）を合わせて *フレーム* と呼びます。読み手は `"ping"` の末尾で止まり、`"ok"` を次の読み取りに残せます。フレームの途中で入出力が中断しても、読み手や書き手は再開する位置を覚えています。
 
-- `BinaryStream`（ストリーム系：TCP、TLS-over-TCP、Unix stream、pipe）：長さプレフィックスを付与し、メッセージ単位で読み書きします。
-- `SeqPacket`（例：SCTP、WebSocket）：パススルー（底層が境界を保持）。
-- `Datagram`（例：UDP、Unix datagram）：パススルー（底層が境界を保持）。
-- `Reader.Read` ではパケットモードはパススルーです。`WithReadLimit` は 1 回の受信後に検査されるため、超過パケットでは `n > limit` と `ErrTooLong` を返し得ます；`n` はそのパケットからコピーされたバイト数です。
-- パケット出力経路は、ゼロ進捗の `ErrWouldBlock` / `ErrMore` の後だけパケット全体を再試行します。`ErrWouldBlock` または `ErrMore` とともに完全受理された非空パケットは再送せず、部分パケット書き込みは `io.ErrShortWrite` として報告されます。
+もともとパケット単位でデータを受け渡す通信方式では、`framer` はヘッダーを追加せずにパケットの境界をそのまま利用します。
 
-構築時に `WithProtocol(...)`（読み/書き別オプションあり）で選ぶか、トランスポート補助オプション（オプション参照）を使います。
-
-## ワイヤ形式
-
-可変長の長さプレフィックス + ペイロードバイト。拡張長のバイトオーダは `WithByteOrder`、または方向別に `WithReadByteOrder` / `WithWriteByteOrder` で設定します。
-
-## フレームデータ形式
-
-`framer` のフレーミングは意図的にコンパクトです：
-
-- 先頭 1 バイト `H0` + 必要に応じて拡張長バイト。
-- `L` をペイロード長（バイト数）とします。
-  - `0 ≤ L ≤ 253`（`0x00..0xFD`）：`H0 = L`。追加の長さバイトなし。
-  - `254 ≤ L ≤ 65535`（`0x0000..0xFFFF`）：`H0 = 0xFE`。次の 2 バイトで `L` を（設定されたバイトオーダで）符号なし 16-bit としてエンコード。
-  - `65536 ≤ L ≤ 2^56-1`：`H0 = 0xFF`。次の 7 バイトに `L` の下位 56-bit を（設定されたバイトオーダで）配置。
-    - Big-endian：バイト `[1..7]` は `L` の下位 56-bit の big-endian 表現。
-    - Little-endian：バイト `[1..7]` は `L` の下位 56-bit の little-endian 表現。
-
-制限とエラー：
-- 最大ペイロード長は `2^56-1`。超える場合は `framer.ErrTooLong`。
-- 読み側に `WithReadLimit` を設定した場合、制限を超える長さは `framer.ErrTooLong`。
+メッセージを丸ごと送受信するには [`NewReader` と `NewWriter`](#ストリームでの送受信) を使います。受信したバイト列がすでに手元にある場合は、[`Decoder`](#入力バッファを直接参照するデコード) でメッセージを少しずつ処理できます。フレーム形式が異なる通信路の間でメッセージを中継するには [`Forwarder`](#メッセージの中継) を使います。
 
 ## インストール
 
 Go 1.27 以降が必要です。
 
-```shell
+```sh
 go get code.hybscloud.com/framer
 ```
 
+モジュールのルートで `go test -timeout=120s -run '^Example' -v .` を実行すると、[再試行](example_test.go)と[コーデック](codec_example_test.go)の例を確認できます。
+
+## ストリームでの送受信
+
+既定の `BinaryStream` モードは、TCP、TCP 上の TLS、Unix ストリームソケット、パイプで使えます。`bytes.Buffer` を使うと、実際に送信されるバイト列をメモリ上で確認できます。
+
 ```go
-c1, c2 := net.Pipe()
-defer c1.Close()
-defer c2.Close()
+var wire bytes.Buffer
+w := framer.NewWriter(&wire)
+for _, msg := range []string{"ping", "ok"} {
+	if _, err := w.Write([]byte(msg)); err != nil {
+		panic(err)
+	}
+}
+fmt.Printf("%q\n", wire.Bytes())
+```
 
-w := framer.NewWriter(c1, framer.WithWriteTCP())
-r := framer.NewReader(c2, framer.WithReadTCP())
+バッファの内容は `"\x04ping\x02ok"` です。先頭の長さにはペイロードのバイト数だけが入ります。どちらのメッセージも収まるバッファを用意して、順に読み取ります。
 
-go func() { _, _ = w.Write([]byte("hello")) }()
-
+```go
+r := framer.NewReader(&wire)
 buf := make([]byte, 64)
+for range 2 {
+	n, err := r.Read(buf)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%d %q\n", n, buf[:n])
+}
+```
+
+出力は `4 "ping"`、`2 "ok"` の順になります。バッファに 64 バイト分の空きがあっても、読み取りはメッセージの末尾で止まります。空のメッセージは値がゼロの 1 バイトで表し、読み取ると `(0, nil)` が返ります。
+
+### 読み取りバッファが小さい場合
+
+ストリームから読み取るときは、メッセージの長さを 2 つの値と照合します。受け付けるメッセージの最大長は読み取り上限で決まります。今回の呼び出しで格納できるバイト数は、`Read` に渡すスライスの長さで決まります。
+
+次の例では容量が 8 バイトのバッファを用意し、最初は長さ 2 のスライスを渡します。
+
+```go
+src := strings.NewReader("\x04ping\x02ok")
+buf := make([]byte, 2, 8)
+r := framer.NewReader(src, framer.WithReadLimit(cap(buf)))
+
 n, err := r.Read(buf)
+if err == io.ErrShortBuffer {
+	buf = buf[:cap(buf)]
+	n, err = r.Read(buf)
+}
 if err != nil {
 	panic(err)
 }
-fmt.Printf("got: %q\n", buf[:n])
+fmt.Printf("%d %q\n", n, buf[:n])
 ```
 
-## ノンブロッキングの使用例
+最初の呼び出しはヘッダーを読み取って `(0, io.ErrShortBuffer)` を返します。ペイロードは `src` に残り、読み手は長さを覚えています。スライスを広げて同じ読み手で再試行すると、`4 "ping"` と表示され、次のフレームは丸ごと残ります。
 
-BinaryStream では `r`、完全な `buf`、累積カウント `received` を接続状態に保持します。イベントループの各サービス処理で一度だけ呼び出します：
+`WithReadLimit(3)` を指定した場合は最初の呼び出しで `ErrTooLong` が返ります。バッファを広げても、この上限は変わりません。
+
+### 読み書きを独立に進める
+
+読み取りの中断中にも書き込みを進めるには、`NewReader(conn)` と `NewWriter(conn)` を別々に呼び出します。読み手と書き手がそれぞれの位置を保持します。
+
+[パイプの例](examples/pipe_test.go)では `net.Pipe` の両端に読み手と書き手を別々に用意します。リクエストと応答を交互にやり取りする[エコーの例](examples/tcp_test.go)では `NewReadWriter` を使います。読み書きでフレームの状態を共有するため、現在の操作を完了してから方向を切り替えます。`NewPipe` が返す同期パイプの両端も状態を共有します。各インスタンスへのアクセスは直列化してください。
+
+## ストリーム操作の再開
+
+ノンブロッキング操作では、完了までに複数回の呼び出しが必要になることがあります。まず `n` を加算し、次に `err` を確認します。`framer.ErrWouldBlock` と `framer.ErrMore` は [`iox`](https://pkg.go.dev/code.hybscloud.com/iox) の同名のシグナルです。
+
+| 戻り値 | 次の処理 |
+|---|---|
+| `nil` | 今回の転送がゼロバイトでも、現在のメッセージの処理は完了です。 |
+| `ErrWouldBlock` | 操作の状態を保ち、入出力が可能になったら再開します。 |
+| `ErrMore` | 入力の有無と今回の処理量の上限に応じて同じ操作を続けます。次の入力がまだ届いていない場合もあります。 |
+
+### 1 件のメッセージを読み終えるまで
+
+接続ごとに `r`、バッファ `buf` 全体、累積バイト数 `received` を保持します。イベントループでは、処理の順番が来るたびに一度だけ読み取りを試み、次のコードが返すシグナルに応じて処理します。
 
 ```go
 n, err := r.Read(buf)
@@ -87,232 +116,218 @@ if err != nil {
 }
 process(buf[:received])
 received = 0
+return nil
 ```
 
-`ErrWouldBlock` または `ErrMore` では状態を保持してスケジューラーへ制御を返し、入力の準備状態と処理予算に従って同じバッファで再開します。エラーが nil のときだけ、空メッセージを含む完全なメッセージを処理します。`n` は今回新しくコピーしたペイロードのバイト数です。以前の進捗を完了する呼び出しではゼロも返ります。
+[読み取りの例](example_test.go)では、最初の 2 回の呼び出しでそれぞれ 2 バイトをコピーし、どちらも `ErrWouldBlock` を返します。3 回目の戻り値は `(0, nil)` です。これで `buf[:4]` にメッセージ `"ping"` がそろいます。このデータを使い終えてからバッファを再利用してください。
 
-## 入力を借用する BinaryStream コーデック
+### 4 回の呼び出しで 1 フレームを書き込む例
 
-呼び出し側のバッファに受信済みのバイトには `Decoder` を使います。ゼロ値は
-ビッグエンディアンとワイヤ形式の最大長を選択します。`NewDecoder(order, limit)`
-は nil または標準バイト順を受け付け、上限ゼロはワイヤ形式の最大長を意味します。
+ストリームへの書き込みを再開するときは、毎回同じ書き手に**メッセージ全体**を渡します。`msg` の内容は `"ping"` で、出力バッファがいっぱいになるたびに下位の書き込みが `ErrWouldBlock` を返すとします。`w.Write(msg)` を 4 回呼び出すと、次のように送信が進みます。
 
-`Decode(src)` は消費した**ワイヤ上のバイト数**と一つの `Chunk` を返します。
-`Data` は容量を長さに制限したペイロードのビュー、`Length` は全ペイロード長、
-`Begin`/`End` はメッセージ境界です。一回の呼び出しは現在のメッセージ末尾で止まります。
-結果を処理して消費分だけ入力を進め、再送入しないでください。`Data` の使用中は
-元の領域を有効に保ちます。デコーダーは入力やペイロードを保持しません。
+| 呼び出し | 今回送信したバイト列 | 戻り値 | ペイロードの累計バイト数 |
+|---|---|---|---|
+| 1 | `\x04` | `(0, ErrWouldBlock)` | 0 |
+| 2 | `"pi"` | `(2, ErrWouldBlock)` | 2 |
+| 3 | `"ng"` | `(2, ErrWouldBlock)` | 4 |
+| 4 | なし | `(0, nil)` | 4 |
 
-`nil` は一メッセージの完了です。`ErrMore` は未完了フレームの進展を示し、
-ヘッダーのみの場合もあります。追加入力の存在は保証しません。空入力は
-`ErrWouldBlock` を返すため、ポーリングせず後続入力を待ちます。入力終了時に
-`Finish()` で切断を検出します。失敗は `Reset()` まで持続します。
-リセットは設定を保持し、新しいストリームまたは確定したフレーム境界を必要とします。
+最初の呼び出しではヘッダーだけを送信します。書き手は空のフレームでも、ヘッダーをどこまで送ったかを覚えています。この例では 4 回目の呼び出しで、追加の書き込みなしにメッセージの送信が完了します。
 
-`EncodeHeader` は指定領域に最短のヘッダーだけを書き込み、失敗時は変更しません。
-両操作ともペイロードのコピー、ヒープ割り当て、待機を行いません。
-処理予算とバッファの寿命は呼び出し側が管理します。
+`nil` が返るまでメッセージの内容を変えないでください。書き手が記録するのは長さと位置なので、同じ長さの別のメッセージに差し替えても検出できません。[ストリームとパケットの再試行の違い](agents/retry.md)も参照してください。
+
+## パケット通信
+
+UDP や Unix データグラムには `Datagram` を、メッセージ単位で動作する SCTP や WebSocket のアダプターには `SeqPacket` を選びます。下位のインターフェースは 1 回の操作で 1 パケットの境界を保つ必要があります。どちらのモードもペイロードをそのまま渡します。
+
+- 読み取り結果が `(0, nil)` なら、空のパケットを受信しています。ゼロバイトでエラーがあれば、パケットはありません。バッファからあふれた部分は破棄されることがあるため、パケット全体が収まる容量を確保してください。
+- 書き込みがゼロバイトで `ErrWouldBlock` または `ErrMore` が返ったら、空のパケットも含めてパケット全体を再度渡します。空のパケットの書き込みが成功するのは `nil` が返ったときだけです。
+- どちらのシグナルでも、`n == len(p) && n > 0` ならパケット全体が受け付けられています。書き込みが可能になったら次のパケットに進みます。一部しか書き込めなかった場合は `io.ErrShortWrite` が返ります。残りを送ると別のパケットになります。
+
+たとえば `WithReadLimit(4)` を指定しても、受信バッファが 4 バイトしかないと、5 バイト目が切り捨てられたことに気付けない場合があります。下位の読み取りがコピーしたバイト数を返すなら、`Read` には 5 バイトのバッファを渡します。`(5, ErrTooLong)` が返ったら、そのパケットを破棄します。次の読み取りは別のパケットから始まります。
+
+## 入力バッファを直接参照するデコード
+
+ストリームのバイト列をすでに受け取っている場合は `Decoder` を使います。1 回の呼び出しで返される `Chunk` は最大 1 個で、次のメッセージには進みません。消費したバイト数 `n` にはヘッダーとペイロードの両方が含まれます。返されたデータが短くても、入力を `n` バイト進めます。次のループは消費したバイト数、ペイロード、`Begin`、`End` の順に表示します。
 
 ```go
+var d framer.Decoder
+for _, input := range [][]byte{{4, 'p', 'i'}, {'n', 'g', 2, 'o', 'k'}} {
+	for len(input) > 0 {
+		n, chunk, err := d.Decode(input)
+		input = input[n:]
+		fmt.Printf("%d %q %t %t\n", n, chunk.Data, chunk.Begin, chunk.End)
+		if err != nil && err != framer.ErrMore {
+			panic(err)
+		}
+	}
+}
+if err := d.Finish(); err != nil {
+	panic(err)
+}
+```
+
+```text
+3 "pi" true false
+2 "ng" false true
+3 "ok" true true
+```
+
+最初の呼び出しでは長さを表すヘッダーと `"pi"` を消費します。次は `"ng"` だけを消費し、同じスライスに次のフレームを残します。`Chunk.Length` はペイロード全体の長さです。`Begin` はヘッダーの検証が済んだことを示し、`End` と `nil` はメッセージの完了を示します。空のメッセージでは両方のフラグが立ちます。
+
+- `Chunk.Data` は入力を参照する読み取り専用のスライスで、容量は長さと同じです。参照中は元のバイト列を書き換えないでください。デコーダーは入力への参照を保持しません。バッファの再利用後も必要なデータは、あらかじめコピーしておきます。
+- `ErrMore` はバイトを消費したものの、まだフレームが完了していないことを示します。ヘッダーの一部だけを読んだ場合はチャンクが得られないこともあります。動作中のデコーダーに空の入力を渡すと `ErrWouldBlock` が返ります。新しい入力が届いたら再開します。
+- 入力が終了し、全バイトを処理したら `Finish` を呼びます。フレームが途中で切れていると `io.ErrUnexpectedEOF` が返ります。正常終了後の `Decode` は `io.EOF` を返します。エラー状態は `Reset` まで続き、リセット後も設定は保たれます。新しいストリームの先頭か、フレームの境界が分かっている位置から再開してください。
+
+この例で `"pi"` の直後にストリームが終了すると、デコーダーはすでにその 2 バイトを返していますが、`Finish` は `io.ErrUnexpectedEOF` を返します。メッセージ全体が必要な処理では、`End` を受け取ってから変更を反映します。
+
+## フレーム形式
+
+`BinaryStream` は、ペイロードの長さ `L` バイトを表せる最短のヘッダーを使います。拡張長のバイト順は既定でビッグエンディアンです。送受信側でバイト順をそろえてください。
+
+| ペイロードのバイト数 | ヘッダー | サイズ |
+|---|---|---|
+| 0 ≤ L ≤ 253 | `L` | 1 バイト |
+| 254 ≤ L ≤ 65535 | `0xFE` に続けて `L` を符号なし 16 ビット整数で格納 | 3 バイト |
+| 65536 ≤ L < 2⁵⁶ | `0xFF` に続けて `L` を符号なし 56 ビット整数で格納 | 8 バイト |
+
+ヘッダーとペイロードを別々のバッファから送る場合は、`EncodeHeader` でヘッダーだけを書き込めます。ペイロードが 300 バイトなら `fe012c` と表示されます。
+
+```go
+payload := make([]byte, 300)
 var header [framer.MaxHeaderSize]byte
 n, err := framer.EncodeHeader(header[:], uint64(len(payload)), nil)
 if err != nil {
-    return err
+	panic(err)
 }
-// header[:n]、payload の順に送信し、I/O が解放するまで両方を保持します。
+fmt.Printf("%x\n", header[:n])
 ```
 
-[増分デコードの例](codec_example_test.go)を参照してください。
+`header[:n]`、`payload` の順に送信します。入出力処理が両方のバッファを使い終えるまで、それぞれの内容を保持してください。エラー時にはヘッダーの格納先は変更されません。`Decode` と `EncodeHeader` は入出力、ヒープ割り当て、ペイロードのコピーを行いません。
 
-## オプション
+送受信側でバイト順が一致しているかどうかを確認するには、300 バイトのメッセージを送ってみます。ヘッダーはビッグエンディアンで `fe 01 2c`、リトルエンディアンで `fe 2c 01` です。`"ping"` のような短いメッセージではヘッダーが 1 バイトなので、バイト順の不一致を検出できません。
 
-- `WithProtocol(proto Protocol)`：`BinaryStream` / `SeqPacket` / `Datagram` を選択（読み/書き方向別もあり）。
-- バイトオーダ：`WithByteOrder`、または `WithReadByteOrder` / `WithWriteByteOrder`。
-- `WithReadLimit(n int)`：読み取り時の最大ペイロードサイズを制限。`Reader.Read` はパケットモードで読み取り後に判定し、`n > limit` と `ErrTooLong` を返す場合があります。
-- `WithRetryDelay(d time.Duration)`：ゼロ進捗の `ErrWouldBlock` ポリシーを設定します。負値は `ErrWouldBlock` を即時返し、ゼロは実行権を譲って再試行し、正値は `d` だけ待機してから再試行します。下層でバイト転送が進んだ結果にはこの待機を適用しません。ヘッダーだけの進捗では、ペイロードのカウントがゼロの場合もあります。関連オプション：`WithNonblock()` / `WithBlock()`。
+`Decoder` のゼロ値ではビッグエンディアンを使い、上限は形式上の最大値である 2⁵⁶−1 バイトです。`NewDecoder(order, limit)` と `EncodeHeader` が受け付けるバイト順は `nil`（ビッグエンディアン）、`binary.BigEndian`、`binary.LittleEndian`、`binary.NativeEndian` のみです。デコーダーの上限にゼロを指定すると形式上の最大値が使われます。
 
-トランスポート補助オプション（プリセット）：
-- `WithReadTCP` / `WithWriteTCP`（`BinaryStream`、ネットワークオーダ BigEndian）
-- `WithReadUDP` / `WithWriteUDP`（`Datagram`、BigEndian）
-- `WithReadWebSocket` / `WithWriteWebSocket`（`SeqPacket`、BigEndian）
-- `WithReadSCTP` / `WithWriteSCTP`（`SeqPacket`、BigEndian）
-- `WithReadUnix` / `WithWriteUnix`（`BinaryStream`、BigEndian）
-- `WithReadUnixPacket` / `WithWriteUnixPacket`（`Datagram`、BigEndian）
-- `WithReadLocal` / `WithWriteLocal`（`BinaryStream`、ネイティブバイトオーダ）
+### ヘッダーが分割されて届く場合
 
-詳細：GoDoc https://pkg.go.dev/code.hybscloud.com/framer
+上の 300 バイトのメッセージに空のフレームを続け、ゼロ値の `Decoder` に分けて渡します。ペイロードが届く前に、デコーダーはメッセージの長さを通知できます。
 
-## 意味論上の契約
+| `Decode` への入力 | 消費バイト数 | イベント | 戻り値 |
+|---|---|---|---|
+| `fe 01` | 2 | なし | `ErrMore` |
+| `2c` | 1 | `Begin`, `Length = 300` | `ErrMore` |
+| 300 バイトのペイロードと後続の `00` | 300 | `End` | `nil` |
+| 残った `00` | 1 | `Begin`, `End`, `Length = 0` | `nil` |
 
-### パケットモードの注記（`SeqPacket` / `Datagram`）
+`NewDecoder(nil, 256)` を使うと、2 回目の呼び出しで `2c` を消費し、`Begin` を通知せずに `ErrTooLong` を返します。ヘッダーの後には拒否したメッセージのペイロードが続きます。この位置でデコーダーをリセットして処理を続けると、ペイロードの先頭バイトが新しいヘッダーとして解釈されます。
 
-- パケットモードはトランスポート境界を保持し、パケット分割は行いません。
-- パケットソースの `(0, nil)` は空メッセージの完了です。ソースエラーを伴うゼロバイトはメッセージを構成しません。空パケット出力は `nil` の場合だけ受理済みで、`(0, ErrWouldBlock)` / `(0, ErrMore)` は保留されます。
-- `Reader.Read` は 1 パケット読み取り後に `WithReadLimit` を適用します。転送補助処理は 1 バイトのセンチネルを使い、超過パケットをバイト転送前に拒否します。
-- パケット境界を保持する宛先では、ゼロ進捗の `ErrWouldBlock` / `ErrMore` の後だけパケット全体を再試行します。`ErrWouldBlock` または `ErrMore` とともに完全受理された非空パケットは再送せず、部分パケット書き込みは境界失敗として `io.ErrShortWrite` を返します。
-- 任意の `io.Writer` への `Reader.WriteTo` は、サフィックス再開を持つバイトコピー転送です。宛先が `framer.Writer` の場合は宛先の代数に従い、パケット出力先はゼロ進捗後にパケット全体を再試行し、ストリーム出力先は進行中の同じフレームを再試行します。
-- パケットソースが `(n > 0, err)` を返した場合、`Reader.WriteTo` は受理したパケットを出力してから `err` を返します。書き込み側で停止した場合、そのソース信号は再試行まで保持されます。
-- 進捗カウントは操作ごとに決まります。`Reader.Read` は `p` にコピーしたバイト数、`Reader.WriteTo` は `dst` に書いたバイト数、`Writer.ReadFrom` は `src` から読んで書き込み側状態に受理したバイト数、`Forwarder.ForwardOnce` は現在フェーズの進捗を返します。
+## メッセージの中継
 
-### 再試行規則
-
-- `ErrWouldBlock` は読み書き可能性の一時停止であり、失敗ではありません。同じ集約呼び出し内で前段のループが進捗していれば、集約処理は正のカウントを返す場合があります。
-- `ErrMore` は操作の継続を保持します。EOF ではなく、追加入力の存在も保証しません。進捗を処理し、その操作の再試行契約と呼び出し側の処理予算に従って再開してください。
-- ストリームで部分進捗後の `Reader.Read` は、同じ `Reader` と同じバッファで再試行します。
-- BinaryStream 一時停止後の `Writer.Write` は、同じ `Writer` と同じメッセージ長で再試行します。BinaryStream のヘッダーバイトは `n` に含めません。空フレームのヘッダーは停止前に書き込み済みの場合があります。再試行はヘッダーを重複させずに同じフレームを完了します。パケットモードで `n == len(p) && n > 0` かつ `ErrWouldBlock` または `ErrMore` の場合、そのパケットは受理済みなので `p` を再送しません。
-- `Reader.WriteTo` は同じ `Reader` と同じ宛先で、`Writer.ReadFrom` は同じ `Writer` で、`Forwarder.ForwardOnce` は同じ `Forwarder` で再試行します。
-
-### パフォーマンス契約
-
-- ホットパスは定常スループットのため実行時チェックを最小化します。
-- 呼び出し側は有効なオプション/バッファ引数、および `ErrWouldBlock` / `ErrMore` 後の操作ごとの再試行規則に責任を持ちます。
-
-### エラー分類
-
-| Error | 意味 | 呼び出し側のアクション |
-|-------|------|------------------------|
-| `nil` | 正常に完了 | 続行。n は今回の呼び出しの進捗 |
-| `io.EOF` | ストリーム終端（これ以上メッセージなし） | 読み取り停止；正常終了 |
-| `io.ErrUnexpectedEOF` | メッセージ途中で終端（ヘッダー/ペイロード不完全） | 致命として扱う；破損や切断の可能性 |
-| `io.ErrShortBuffer` | 宛先バッファが小さすぎる | より大きいバッファで再試行 |
-| `io.ErrShortWrite` | 宛先 Writer が提供バイト数より少なく受理 | 文脈に応じて再試行または致命 |
-| `io.ErrNoProgress` | ストリーム Reader または汎用 ReadFrom ソースが非空バッファで `(0, nil)` を返した | 停止するか再試行を呼び出し側に委ねる。framer は進捗なしでポーリングしない |
-| `framer.ErrWouldBlock` | 今は待たないと進捗できない | 後で再試行（poll/event 後）；`n` は >0 の場合あり |
-| `framer.ErrMore` | 同じ操作にまだ返す進捗があり、EOF や読み書き可能性の一時停止とは別です | 進捗を処理し、操作の入力・スケジュール契約に従って再開 |
-| `framer.ErrTooLong` | メッセージが設定済み制限、転送上限、またはワイヤ形式上限を超過 | 拒否；状況により致命 |
-| `framer.ErrInvalidArgument` | nil reader/writer や不正な設定 | 設定を修正 |
-
-### 結果表
-
-以下の Reader/Writer のカウントは呼び出し単位であり、メッセージ全体の累積長ではありません。再試行間で合計してください。`n == 0` と nil で以前の進捗が完了する場合もあります。
-
-**`Reader.Read(p []byte) (n int, err error)`**（BinaryStream）
-
-| 条件 | n | err |
-|------|---|-----|
-| 1 メッセージを完全に返す | 今回コピーしたペイロードのバイト数。0 も可 | `nil` |
-| `len(p) < ペイロード長` | 0 | `io.ErrShortBuffer` |
-| ペイロードが ReadLimit 超過 | 0 | `ErrTooLong` |
-| 下層が `ErrWouldBlock` を返す | 今回コピーしたペイロードのバイト数。0 も可 | `ErrWouldBlock` |
-| 下層が more | 今回コピーしたペイロードのバイト数。0 も可 | `ErrMore` |
-| メッセージ境界で EOF | 0 | `io.EOF` |
-| ヘッダー/ペイロード途中で EOF | 今回コピーしたペイロードのバイト数。0 も可 | `io.ErrUnexpectedEOF` |
-
-**`Writer.Write(p []byte) (n int, err error)`**（BinaryStream）
-
-| 条件 | n | err |
-|------|---|-----|
-| 1 フレームを完全に送信 | 今回受理したペイロードのバイト数。0 も可 | `nil` |
-| ペイロードが最大（2^56-1）超過 | 0 | `ErrTooLong` |
-| 下層が `ErrWouldBlock` を返す | 今回受理したペイロードのバイト数。0 も可 | `ErrWouldBlock` |
-| 下層が more | 今回受理したペイロードのバイト数。0 も可 | `ErrMore` |
-
-**`Reader.WriteTo(dst io.Writer) (n int64, err error)`**
-
-| 条件 | n | err |
-|------|---|-----|
-| EOF まで転送完了 | ペイロード合計バイト数 | `nil` |
-| 下層 reader が `ErrWouldBlock` を返す | 書けたペイロードバイト数 | `ErrWouldBlock` |
-| 下層 reader が more | 書けたペイロードバイト数 | `ErrMore` |
-| dst が `ErrWouldBlock` を返す | 書けたペイロードバイト数 | `ErrWouldBlock` |
-| パケットソースが転送前に ReadLimit 超過 | そのパケット前に書けたバイト数 | `ErrTooLong` |
-| メッセージが内部バッファ（既定 64KiB）超過 | これまでのバイト数 | `ErrTooLong` |
-| メッセージ途中でストリーム終端 | これまでのバイト数 | `io.ErrUnexpectedEOF` |
-
-**`Writer.ReadFrom(src io.Reader) (n int64, err error)`**
-
-| 条件 | n | err |
-|------|---|-----|
-| src EOF までエンコード完了 | `src` から読んだ合計バイト数 | `nil` |
-| src が `(0, nil)` を返す | この呼び出しで既に受理したバイト数 | `io.ErrNoProgress` |
-| src が `ErrWouldBlock` を返す | シグナル前に `src` から読んだバイト数 | `ErrWouldBlock` |
-| src が more | シグナル前に `src` から読んだバイト数 | `ErrMore` |
-| 下層 writer が `ErrWouldBlock` を返す | 停止前に `src` から読んで受理したバイト数；書き込み側だけの再開では 0 | `ErrWouldBlock` |
-| 下層 writer が more | 停止前に `src` から読んで受理したバイト数；書き込み側だけの再開では 0 | `ErrMore` |
-
-**`Forwarder.ForwardOnce() (n int, err error)`**
-
-| 条件 | n | err |
-|------|---|-----|
-| 1 メッセージを完全にフォワード | 今回受理したペイロードのバイト数。0 も可 | `nil` |
-| パケットソースが `(n > 0, io.EOF)` を返す | 今回受理したペイロードのバイト数。0 も可 | `nil`（次回 `io.EOF`） |
-| メッセージなし | 0 | `io.EOF` |
-| source が `ErrWouldBlock` を返す | packet を出していない場合は読んだバイト数；パケットソースの `n > 0` は先に出力され、ペイロードバイト数（書きフェーズ）を返す | `ErrWouldBlock` |
-| source が more | packet を出していない場合は読んだバイト数；パケットソースの `n > 0` は先に出力され、ペイロードバイト数（書きフェーズ）を返す | `ErrMore` |
-| 書きフェーズが `ErrWouldBlock` を返す | この呼び出しで書いたバイト数 | `ErrWouldBlock` |
-| 書きフェーズ more | この呼び出しで書いたバイト数 | `ErrMore` |
-| ストリームメッセージまたは必要なパケット読み取り容量が内部バッファ超過 | 0 | `io.ErrShortBuffer` |
-| パケットが転送前に ReadLimit/既定パケット転送上限を超過 | パケットから読み取ったが転送していないバイト数 | `ErrTooLong` |
-| メッセージ途中で終端 | これまでのバイト数 | `io.ErrUnexpectedEOF` |
-
-### 操作の分類
-
-| 操作 | 境界の扱い | 用途 |
-|------|------------|------|
-| `Reader.Read` | **境界保持**：完了した一操作が一メッセージに対応。再試行が必要な場合あり | アプリ側のメッセージ処理 |
-| `Writer.Write` | **境界保持**：完了した一操作が一メッセージに対応。再試行が必要な場合あり | アプリ側のメッセージ送信 |
-| `Reader.WriteTo` | 任意の書き込み先には**バイト転送**；既知の `framer` 宛先はパケット/フレーム再試行則を保持 | サフィックス再開付きの高効率転送 |
-| `Writer.ReadFrom` | **チャンク**：src の各チャンクを 1 メッセージにする；パケット出力はゼロ進捗後のみ全体再試行 | 高効率エンコード；上流境界は保持しない |
-| `Forwarder.ForwardOnce` | **境界保持リレー**：1 つデコードして 1 つ再エンコード | 境界が必要なプロキシ/中継 |
-
-### ブロッキング・ポリシー
-
-既定では **ノンブロッキング**（`WithNonblock()`）で、`ErrWouldBlock` を即時返します。
-
-- `WithBlock()` または `WithRetryDelay(0)`：ゼロ進捗の `ErrWouldBlock` で実行権を譲り（`runtime.Gosched`）再試行
-- `WithRetryDelay(d > 0)`：ゼロ進捗の `ErrWouldBlock` で `d` だけ待機して再試行
-- `RetryDelay` が負（既定）：ゼロ進捗の `ErrWouldBlock` を即時返す
-- 下層の `ErrWouldBlock` が正のバイト進捗を伴う場合、このポリシーによる待機は行いません。公開カウントは各操作の契約に従い、ヘッダーだけの進捗ではゼロの場合もあります。上記の規則どおり同じ操作を再開してください。
-
-`WithNonblock()` は framer の would-block 再試行を無効にします。下層のブロッキング通信をノンブロッキングには変えません。
-
-`framer` は `code.hybscloud.com/iox` の制御フローシグナルを使用します。`ErrWouldBlock` と `ErrMore` は `iox` のエイリアスであり、他の `iox` 対応コンポーネント（`iofd`、`takt`）との直接統合が可能です。
-
-## 高速パス
-
-`framer` は標準ライブラリのコピー最適化パスを実装し、`io.Copy` 系エンジンや `iox.CopyPolicy` と相互運用します：
-
-- `(*Reader).WriteTo(io.Writer)`：フレーム化されたメッセージのペイロードを `dst` に効率的に転送。
-  - Stream（`BinaryStream`）：メッセージ単位で処理し、ペイロードバイトのみを `dst` に書きます。`ReadLimit == 0` の場合、保守的な既定上限（64KiB）を用い、それを超えるメッセージは `framer.ErrTooLong`。
-  - Packet（`SeqPacket`/`Datagram`）：パススルーのバイト転送。センチネル容量の読み取りで超過パケットを転送前に拒否し、`n` は `dst` に書いたバイト数を数えます。
-  - 書き込み側の `framer.ErrWouldBlock` / `framer.ErrMore` は進捗（書き込めたバイト数）と共にそのまま返します。バイトと一緒に返ったパケットソースエラーは、受理したパケットの出力後に返します。
-
-- `(*Writer).ReadFrom(io.Reader)`：チャンクからメッセージへ変換します。`src` の各非空 `Read` チャンクを 1 メッセージとしてエンコードして `w.Write` します。
-  - 効率的ですが、src のアプリケーション境界は保持しません。
-  - パケット出力は各チャンクを 1 パケットとして出力しますが、入力プロトコルを特定しません。ソースが `(0, nil)` を返すと空メッセージを出力せず、直ちに `io.ErrNoProgress` を返します。
-  - `framer.ErrWouldBlock` / `framer.ErrMore` はそのまま返します。`n` は `src` から読んで書き込み側状態に受理したバイト数です。
-
-推奨：ノンブロッキングループでは、`ErrWouldBlock` / `ErrMore` を明示的に扱えるリトライポリシー付きの `iox.CopyPolicy`（例：`PolicyRetry`）を使ってください。
-
-**定常経路での割り当て 0**：初回のバッファ確保後、`Forwarder` と `WriteTo` パスは内部バッファを再利用します。定常状態ではメッセージあたりのヒープ割り当ては発生しません。
-
-**部分書き込みの回復に関する注意：** ノンブロッキングな宛先に対して `iox.Copy` を使用すると、部分書き込みが発生する可能性があります。ソースが `io.Seeker` を実装していない場合、`iox.Copy` はデータの暗黙的な損失を防ぐために `iox.ErrNoSeeker` を返します。シーク不可能なソース（例：ネットワークソケット）の場合は、書き込み側のセマンティックエラーに対して `PolicyRetry` を設定した `iox.CopyPolicy` を使用し、読み取ったすべてのバイトが返却前に書き込まれることを保証してください。
-
-[ベンチマークガイド](BENCHMARKS.md)では、接続先が 1 つの場合と複数の場合について、フレーム処理速度、ペイロードのスループット、メモリ割り当てを測定する方法を説明します。
-
-## 転送
-
-- ワイヤレベルのプロキシ（バイトエンジン）：バイト単位の転送で足り、上位の境界保持が不要な場合は `iox.CopyPolicy` と標準 `io` の高速経路（`WriterTo`/`ReaderFrom`）を使用します。
-- メッセージ単位のリレー（境界保持）：`framer.NewForwarder(dst, src, ...)` を使い、poll ループで `ForwardOnce()` を呼びます。`src` から 1 メッセージをデコードし、`dst` に 1 メッセージとして再エンコードします。
-  - ノンブロッキング：`framer.ErrWouldBlock` または `framer.ErrMore` の後は同じ `Forwarder` インスタンスで再試行してください。パケットソースの `(n > 0, err)` はソース信号を返す前に出力され、書き込み側の一時停止はそのソース信号を後続の同一 `Forwarder` 再試行まで保持します。
-  - 制限：内部バッファがストリームメッセージまたは必要なパケット読み取り容量に不足する場合は `io.ErrShortBuffer`。パケットが転送前に `WithReadLimit` または既定パケット転送上限を超える場合は `framer.ErrTooLong`。
-  - 構築後は定常経路での割り当て 0；内部バッファを再利用します。
-
-メッセージ中継の例：
+`NewForwarder(dst, src, ...)` で中継用のインスタンスを一度だけ作成します。メッセージを 1 件読み終えてから、宛先の形式で書き出します。
 
 ```go
-fwd := framer.NewForwarder(dst, src, framer.WithReadTCP(), framer.WithWriteTCP())
+src := strings.NewReader("\x04ping\x02ok")
+var dst bytes.Buffer
+fwd := framer.NewForwarder(&dst, src, framer.WithReadTCP(), framer.WithWriteTCP())
 ```
 
-転送器は一度だけ構築します。以後の各サービス処理は同じインスタンスを使い、制御シグナルを呼び出し側に返します：
+処理を進めるたびに、同じインスタンスの `ForwardOnce` を呼びます。
 
 ```go
-_, err := fwd.ForwardOnce()
+n, err := fwd.ForwardOnce()
+fmt.Printf("%d %q\n", n, dst.Bytes())
 return err
 ```
 
+最初の呼び出しは `4 "\x04ping"` と表示し、`nil` を返します。2 回目は `"ok"` のフレームを追記し、次の呼び出しで `io.EOF` が返ります。読み取り中に中断した場合、`n` は今回読み取ったペイロードのバイト数です。書き込みに進んだ場合、`n` は今回書き込んだバイト数です。両段階の値を足すと、同じバイトを二重に数えることがあります。
+
+入出力で異なる通信方式を使うこともできます。このストリームを接続済みの UDP ソケットに中継するには、ソケットを `dst` に渡し、`WithWriteTCP()` を `WithWriteUDP()` に変更します。`"ping"` と `"ok"` がそれぞれ独立したデータグラムとして送信されます。フレーム処理が重複しないように、入出力には下位の通信路を直接渡します。
+
+## 一括転送
+
+`NewReader` と `NewWriter` は Go の標準インターフェースを返します。その具象型は一括転送用の [`io.WriterTo` と `io.ReaderFrom`](https://pkg.go.dev/code.hybscloud.com/framer) を実装しています。どちらも入力元の EOF を正常終了として扱います。いずれの制御シグナルを受け取った場合も、入力元と出力先を変えずに同じメソッドを再開します。
+
+| メソッド | 転送内容 | 呼び出しごとのバイト数 |
+|---|---|---|
+| `Reader.WriteTo(dst)` | 通常の `io.Writer` にはペイロードを連結して書き込み、再開時には未送信の部分から続けます。出力先が `*framer.Writer` または `*framer.ReadWriter` なら、空のメッセージも含めて境界を保ち、出力先の規則に従って再試行します。 | `dst` に書き込んだペイロードのバイト数 |
+| `Writer.ReadFrom(src)` | 入力元から一度に読み取った空でないデータを 1 メッセージにします。パケット出力でも、読み取りの単位で境界が決まります。 | 書き手が入力元から受け取ったバイト数。保留中のデータを書き出しただけならゼロです。 |
+
+入力元から `"pi"` と `"ng"` が別々に読み取られると、`Writer.ReadFrom` は 2 件のメッセージを作ります。1 件として送りたい場合は `"ping"` 全体を `Write` に渡します。入力がすでにフレーム化されていれば `ForwardOnce` で中継できます。
+
+### `io.Copy` で空のメッセージを保つ
+
+同じ 3 件のメッセージを、まず通常のバッファに、次にフレームを書き出す書き手にコピーします。真ん中のメッセージは空です。
+
+```go
+const input = "\x04ping\x00\x02ok"
+var plain, framed bytes.Buffer
+
+n, err := io.Copy(&plain, framer.NewReader(strings.NewReader(input)))
+if err != nil {
+	panic(err)
+}
+fmt.Printf("%d %q\n", n, plain.Bytes())
+
+dst := framer.NewWriter(&framed)
+n, err = io.Copy(dst, framer.NewReader(strings.NewReader(input)))
+if err != nil {
+	panic(err)
+}
+fmt.Printf("%d %q\n", n, framed.Bytes())
+```
+
+```text
+6 "pingok"
+6 "\x04ping\x00\x02ok"
+```
+
+どちらの呼び出しもペイロードの合計は 6 バイトです。最初の出力では空のメッセージがあったことが分かりません。2 番目の出力では、2 つのフレームの間にある `\x00` がその位置を示します。`dst` はそのまま渡してください。ラッパーで具象型 `*framer.Writer` が隠れると、`WriteTo` は通常のバイト列の出力先として扱います。
+
+### 転送の再開
+
+パケットのデータとエラーを同時に受け取ると、`WriteTo` と `ForwardOnce` は、出力が途中で中断しても受け付けたパケットを転送してから入力元のエラーを返します。`ReadFrom` も読み取ったデータを同様に扱います。最後のパケットとともに `io.EOF` を受け取った場合、`ForwardOnce` はその転送を正常に完了し、次の呼び出しで EOF を返します。
+
+`io.Copy` と `iox.CopyPolicy` は、出力先の `ReadFrom` よりも入力元の `WriteTo` を優先します。選ばれたメソッドが未送信のデータを保持します。汎用のバイトコピーループで一部を書き込んだ後に制御シグナルを返すと、入力元を巻き戻せない場合に `iox.ErrNoSeeker` が返ることがあります。残りを保持するには、最初から `iox.CopyPolicy` を使い、書き込み側のシグナルに対してポリシーが `iox.PolicyRetry` を返すようにします。
+
+## 上限とエラー
+
+`WithReadLimit(n)` は `n` が正の場合にペイロードのバイト数に上限を設定します。ストリームではペイロードを読む前にヘッダーの長さ情報を確認します。パケットでは受信後に確認するため、`Read` が `ErrTooLong` とともに上限を超える `n` を返すことがあります。
+
+`WriteTo` と `ForwardOnce` は設定した上限と同じ大きさのペイロード用バッファを使います。既定では 64 KiB です。パケット入力では、出力前に上限超過を検出できるように 1 バイト余分に確保します。`WriteTo` の転送量には拒否したバイトを含めません。`ForwardOnce` は読み取ったバイト数に含めることがあります。
+
+| 戻り値 | 意味と対処 |
+|---|---|
+| `io.EOF` / `io.ErrUnexpectedEOF` | フレーム間の EOF は正常終了です。ヘッダーやペイロードの途中の EOF は、フレームが途中で切れたことを示します。 |
+| `io.ErrShortBuffer` | ストリームの `Read` では同じ読み手に大きなバッファを渡して再試行します。`ForwardOnce` では中継用バッファが不足しています。ヘッダーを読み始める前にサイズを決めてください。 |
+| `io.ErrShortWrite` | パケットの一部しか書けなかったか、ストリームの再試行時にメッセージ長が変わったか、書き込みバイト数が不正でないかを確認します。 |
+| `io.ErrNoProgress` | 空でないスライスへのストリーム読み取りか、`ReadFrom` の汎用入力元が `(0, nil)` を返しました。再試行前に入力元を確認します。 |
+| `ErrTooLong` | メッセージを拒否します。設定した上限、形式上の最大値、または `WriteTo` やパケット中継の既定の上限を超えています。 |
+| `ErrInvalidArgument` | 入出力先、コーデックのバイト順、デコーダーの上限を確認します。 |
+
+## オプション
+
+`WithProtocol` と `WithByteOrder` は読み書きの両方に適用されます。片方向だけ設定するには `WithReadProtocol`、`WithWriteProtocol`、`WithReadByteOrder`、`WithWriteByteOrder` を使います。同じ項目については後から指定した値が優先されます。
+
+| 通信方式 | 読み書きの設定 | モード |
+|---|---|---|
+| TCP または Unix ストリーム | `WithReadTCP` / `WithWriteTCP`、`WithReadUnix` / `WithWriteUnix` | `BinaryStream`、ビッグエンディアン |
+| ローカルストリーム | `WithReadLocal` / `WithWriteLocal` | `BinaryStream`、ネイティブバイト順 |
+| UDP または Unix パケットソケット | `WithReadUDP` / `WithWriteUDP`、`WithReadUnixPacket` / `WithWriteUnixPacket` | `Datagram` |
+| WebSocket または SCTP | `WithReadWebSocket` / `WithWriteWebSocket`、`WithReadSCTP` / `WithWriteSCTP` | `SeqPacket` |
+
+既定の設定 `WithNonblock()` では、読み書きの操作が `ErrWouldBlock` をすぐに返します。下位の入出力自体はブロックすることがあります。転送がゼロバイトで `ErrWouldBlock` が返った場合、`WithBlock()` または `WithRetryDelay(0)` は実行権を譲ってから再試行します。待ち時間が正なら指定時間だけ待って再試行し、負ならすぐに制御を返します。下位の入出力で 1 バイトでも転送されれば、ヘッダーだけでペイロードがゼロバイトのときも待機しません。
+
+`WriteTo`、`ReadFrom`、`ForwardOnce` はバッファを再利用し、準備が済めばメッセージごとにヒープ領域を割り当てることはありません。完了したメッセージ数、ペイロードのスループット、メモリ割り当ての測定方法は[ベンチマークガイド](BENCHMARKS.md)にまとめています。
+
+## 移植性
+
+マシン間でメッセージをやり取りしたり、ファイルに保存したりする場合は、バイト順を固定します。既定のビッグエンディアン形式は異なるアーキテクチャ間でも使えます。`WithReadLocal()` と `WithWriteLocal()` は、送受信側のネイティブバイト順が一致する場合に限って使います。
+
+[CI ワークフロー](.github/workflows/ci.yml)では Linux、macOS、Windows でテストを実行し、ほかの Linux アーキテクチャ向けにはテストをクロスコンパイルします。
+
 ## ライセンス
 
-MIT — [LICENSE](LICENSE) を参照。
+MIT · [LICENSE](LICENSE)
 
 ©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

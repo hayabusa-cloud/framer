@@ -1,83 +1,112 @@
-# framer — frontières de messages en E/S de flux
+# framer
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/framer.svg)](https://pkg.go.dev/code.hybscloud.com/framer)
 [![Benchmarks](https://github.com/hayabusa-cloud/framer/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/framer/actions/workflows/benchmarks.yml)
-[![Coverage Status](https://codecov.io/gh/hayabusa-cloud/framer/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/framer)
+[![Codecov](https://codecov.io/gh/hayabusa-cloud/framer/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/framer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Langues / Languages:** [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | Français
+Délimitation des messages sur les flux d’octets et les transports par paquets en Go.
 
-Encapsulation de messages en trames, portable pour Go. Préserve “un message par `Read`/`Write`” au-dessus des transports en flux.
-
-Portée : préservation des frontières de messages dans les transports en flux.
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
 ## Vue d’ensemble
 
-Les flux d'octets comme TCP, Unix stream et les pipes ne préservent pas les frontières des messages applicatifs. Framer ajoute des préfixes de longueur pour que chaque opération de lecture/écriture terminée corresponde à un message. Une opération non bloquante peut nécessiter plusieurs appels avec état conservé.
+`framer` est un paquet Go qui préserve les limites des messages lors des lectures et des écritures avec `io.Reader` et `io.Writer`.
 
-- Préservation des frontières de message sur les flux d’octets (TCP, Unix stream, pipes).
-- Pass-through sur les transports qui préservent déjà les frontières (UDP, Unix datagram, WebSocket, SCTP).
-- Format sur le fil portable ; ordre des octets configurable.
+Si vous envoyez `"ping"` puis `"ok"` sur une connexion TCP, le destinataire peut lire d’abord `"pi"`, puis `"ngok"`. TCP conserve l’ordre des octets, mais seule l’application sait où se termine chaque message.
 
-## Adaptation de protocole
+Sur un flux, `framer` fait précéder chaque message de la longueur de ses données. Ce préfixe et les données utiles forment une *trame*. Le lecteur peut ainsi s’arrêter à la fin de `"ping"` et laisser `"ok"` pour la lecture suivante. En cas d’interruption au milieu d’une trame, la position de reprise est mémorisée aussi bien en lecture qu’en écriture.
 
-- `BinaryStream` (transports stream : TCP, TLS-over-TCP, Unix stream, pipes) : ajoute un préfixe de longueur ; lit/écrit des messages entiers.
-- `SeqPacket` (ex. SCTP, WebSocket) : passage direct ; le transport préserve déjà les frontières.
-- `Datagram` (ex. UDP, Unix datagram) : passage direct ; le transport préserve déjà les frontières.
-- Pour `Reader.Read`, les modes paquet sont en passage direct : `WithReadLimit` est vérifié après une réception, donc un paquet surdimensionné peut retourner `n > limit` avec `ErrTooLong` ; `n` est le nombre d’octets copiés depuis ce paquet.
-- Les chemins de sortie paquet réessaient les paquets entiers seulement après `ErrWouldBlock` / `ErrMore` sans progrès ; un paquet non vide entièrement accepté et retourné avec `ErrWouldBlock` ou `ErrMore` n'est pas rejoué, et les écritures partielles de paquet sont reportées comme `io.ErrShortWrite`.
+Lorsque le transport livre déjà un paquet à la fois, `framer` en conserve les limites sans ajouter de préfixe.
 
-Sélection à la construction via `WithProtocol(...)` (variantes lecture/écriture) ou via des fonctions utilitaires de transport (voir Options).
-
-## Format sur le fil
-
-Préfixe de longueur compact à taille variable, suivi des octets de charge utile. L’ordre des octets pour la longueur étendue est configurable : `WithByteOrder`, ou par direction `WithReadByteOrder` / `WithWriteByteOrder`.
-
-## Format des données de trame
-
-Le schéma de framing utilisé par `framer` est volontairement compact :
-
-- Octet d’en-tête `H0` + octets optionnels de longueur étendue.
-- Soit `L` la longueur de la charge utile en octets.
-  - Si `0 ≤ L ≤ 253` (`0x00..0xFD`) : `H0 = L`. Aucun octet supplémentaire.
-  - Si `254 ≤ L ≤ 65535` (`0x0000..0xFFFF`) : `H0 = 0xFE` et les 2 octets suivants encodent `L` en entier non signé 16-bit dans l’ordre configuré.
-  - Si `65536 ≤ L ≤ 2^56-1` : `H0 = 0xFF` et les 7 octets suivants portent les 56 bits de poids faible de `L`, dans l’ordre configuré.
-    - Big-endian : les octets `[1..7]` sont les 56 bits de poids faible de `L` en big-endian.
-    - Little-endian : les octets `[1..7]` sont les 56 bits de poids faible de `L` en little-endian.
-
-Limites et erreurs :
-- Longueur maximale de charge utile : `2^56-1` ; au-delà, `framer.ErrTooLong`.
-- Avec une limite de lecture (`WithReadLimit`), les longueurs au-delà échouent avec `framer.ErrTooLong`.
+Utilisez [`NewReader` et `NewWriter`](#messages-sur-un-flux) pour recevoir et envoyer des messages entiers. Si votre application dispose déjà des octets reçus, [`Decoder`](#décodage-à-partir-dun-tampon-emprunté) permet de traiter un message par fragments. Avec [`Forwarder`](#relais-de-messages), vous pouvez relayer des messages entre deux transports qui utilisent des formats de trame différents.
 
 ## Installation
 
-Nécessite Go 1.27 ou une version ultérieure.
+Go 1.27 ou une version ultérieure est nécessaire.
 
-```shell
+```sh
 go get code.hybscloud.com/framer
 ```
 
+Depuis la racine du module, exécutez `go test -timeout=120s -run '^Example' -v .` pour essayer les exemples de [reprise](example_test.go) et de [codage et décodage](codec_example_test.go).
+
+## Messages sur un flux
+
+Le mode par défaut, `BinaryStream`, convient à TCP, à TLS sur TCP, aux sockets Unix de type flux et aux tubes. Un `bytes.Buffer` permet d’examiner en mémoire les octets qui seraient transmis.
+
 ```go
-c1, c2 := net.Pipe()
-defer c1.Close()
-defer c2.Close()
+var wire bytes.Buffer
+w := framer.NewWriter(&wire)
+for _, msg := range []string{"ping", "ok"} {
+	if _, err := w.Write([]byte(msg)); err != nil {
+		panic(err)
+	}
+}
+fmt.Printf("%q\n", wire.Bytes())
+```
 
-w := framer.NewWriter(c1, framer.WithWriteTCP())
-r := framer.NewReader(c2, framer.WithReadTCP())
+Le tampon contient maintenant `"\x04ping\x02ok"`. Chaque longueur compte uniquement les octets de données utiles. Pour lire les deux messages, prévoyez un tampon assez grand pour le plus long des deux.
 
-go func() { _, _ = w.Write([]byte("hello")) }()
-
+```go
+r := framer.NewReader(&wire)
 buf := make([]byte, 64)
+for range 2 {
+	n, err := r.Read(buf)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%d %q\n", n, buf[:n])
+}
+```
+
+Le code affiche `4 "ping"` puis `2 "ok"`. Même avec 64 octets disponibles, chaque lecture réussie s’arrête à la fin d’un message. Un message vide occupe un seul octet de valeur zéro sur le flux et sa lecture renvoie `(0, nil)`.
+
+### Lecture avec un petit tampon
+
+Sur un flux, le lecteur compare la longueur du message à deux valeurs. La limite de lecture fixe la taille maximale des messages acceptés. La longueur de la tranche passée à `Read` détermine combien d’octets elle peut contenir lors de cet appel.
+
+Ici, le tampon a une capacité de huit octets, mais seuls deux sont accessibles au premier appel.
+
+```go
+src := strings.NewReader("\x04ping\x02ok")
+buf := make([]byte, 2, 8)
+r := framer.NewReader(src, framer.WithReadLimit(cap(buf)))
+
 n, err := r.Read(buf)
+if err == io.ErrShortBuffer {
+	buf = buf[:cap(buf)]
+	n, err = r.Read(buf)
+}
 if err != nil {
 	panic(err)
 }
-fmt.Printf("got: %q\n", buf[:n])
+fmt.Printf("%d %q\n", n, buf[:n])
 ```
 
-## Utilisation non bloquante
+Le premier appel lit l’en-tête et renvoie `(0, io.ErrShortBuffer)`. Les données utiles restent dans `src` et le lecteur garde la longueur en mémoire. En élargissant la tranche puis en réutilisant le même lecteur, le programme affiche `4 "ping"` et laisse la trame suivante intacte.
 
-En BinaryStream, conservez `r`, le `buf` entier et le compteur cumulé `received` dans l'état de la connexion. Chaque traitement de la boucle d'événements effectue un appel :
+Avec `WithReadLimit(3)`, le premier appel renverrait `ErrTooLong`. Agrandir le tampon ne change pas cette limite.
+
+### Lecture et écriture indépendantes
+
+Pour pouvoir écrire pendant la suspension d’une lecture, créez deux instances distinctes avec `NewReader(conn)` et `NewWriter(conn)`. Chaque sens de transmission conserve ainsi sa propre position.
+
+Dans [l’exemple de communication par tube](examples/pipe_test.go), un côté de `net.Pipe` sert à la lecture et l’autre à l’écriture. Pour alterner requêtes et réponses, [l’exemple d’écho](examples/tcp_test.go) utilise `NewReadWriter`. Les deux sens partagent l’état de la trame. Terminez donc chaque opération avant de changer de sens. Les deux extrémités synchrones de `NewPipe` partagent également leur état. Accédez à chaque instance de manière séquentielle.
+
+## Reprise sur un flux
+
+Une opération non bloquante peut nécessiter plusieurs appels. Ajoutez d’abord `n` au total, puis examinez `err`. `framer.ErrWouldBlock` et `framer.ErrMore` sont les mêmes signaux que ceux de [`iox`](https://pkg.go.dev/code.hybscloud.com/iox).
+
+| Résultat | Suite à donner |
+|---|---|
+| `nil` | Le message est complet, même si cet appel n’a transféré aucun octet. |
+| `ErrWouldBlock` | Conservez l’état de l’opération et reprenez-la lorsque le transport est prêt. |
+| `ErrMore` | Poursuivez la même opération en fonction des données disponibles et du temps imparti. Il faudra peut-être attendre la suite des données. |
+
+### Terminer une lecture
+
+Pour chaque connexion, conservez `r`, le tampon `buf` entier et le compteur cumulé `received`. À chaque tour, la boucle d’événements effectue une tentative et traite le signal renvoyé par ce code.
 
 ```go
 n, err := r.Read(buf)
@@ -87,237 +116,218 @@ if err != nil {
 }
 process(buf[:received])
 received = 0
+return nil
 ```
 
-Sur `ErrWouldBlock` ou `ErrMore`, conservez cet état et rendez la main à l'ordonnanceur. Reprenez avec le même buffer selon les données disponibles et le budget de travail. Traitez le message complet uniquement si l'erreur est nil, y compris les messages vides. `n` compte les octets de charge utile copiés pendant cet appel ; un appel terminant une progression antérieure peut retourner zéro.
+Dans [l’exemple de lecture](example_test.go), les deux premiers appels copient chacun deux octets et renvoient `ErrWouldBlock`. Le troisième renvoie `(0, nil)`. Le message complet se trouve dans `buf[:4]` et vaut `"ping"`. Terminez le traitement de ces octets avant de réutiliser le tampon.
 
-## Codec BinaryStream avec entrée empruntée
+### Une écriture en quatre appels
 
-Utilisez `Decoder` pour des octets déjà reçus dans les buffers de l'appelant.
-Sa valeur zéro sélectionne big-endian et le maximum du format ;
-`NewDecoder(order, limit)` accepte nil ou les ordres standard, avec une limite
-nulle pour le maximum du format.
+Pour reprendre une écriture sur un flux, passez le **message entier** à la même instance. Supposons que `msg` contienne `"ping"` et que le transport renvoie `ErrWouldBlock` chaque fois que son tampon de sortie est plein. Voici ce que transmet chaque appel de `w.Write(msg)`.
 
-`Decode(src)` retourne les **octets du format consommés** et un `Chunk` :
-`Data` est une vue de la charge utile dont la capacité égale la longueur,
-`Length` est la longueur totale et `Begin`/`End` marquent les frontières.
-Chaque appel s'arrête à la fin du message courant. Traitez le résultat et
-avancez du nombre d'octets consommés, sans les rejouer. Gardez le stockage
-valide pendant l'utilisation de `Data` ; le décodeur ne conserve aucune entrée
-ni charge utile.
+| Appel | Nouveaux octets transmis | Résultat | Total des octets utiles |
+|---|---|---|---|
+| 1 | `\x04` | `(0, ErrWouldBlock)` | 0 |
+| 2 | `"pi"` | `(2, ErrWouldBlock)` | 2 |
+| 3 | `"ng"` | `(2, ErrWouldBlock)` | 4 |
+| 4 | Aucun | `(0, nil)` | 4 |
 
-`nil` termine un message. `ErrMore` indique une progression dans une trame
-incomplète, éventuellement limitée à l'en-tête ; il ne garantit pas d'autres
-données disponibles. Une entrée vide retourne `ErrWouldBlock` : attendez
-d'autres données sans scrutation continue. Appelez `Finish()` en fin d'entrée
-pour détecter une troncature. Les échecs persistent jusqu'à `Reset()`, qui
-conserve la configuration et exige un nouveau flux ou une frontière établie.
+Le premier appel envoie uniquement l’en-tête. L’instance mémorise cette progression, même pour une trame vide. Ici, le quatrième appel termine l’envoi du message sans écrire d’octet supplémentaire.
 
-`EncodeHeader` écrit seulement l'en-tête minimal dans le stockage fourni ;
-les erreurs le laissent intact. Les deux opérations évitent copie de charge
-utile, allocation sur le tas et attente. L'appelant contrôle le budget de
-traitement et la durée de vie des buffers.
+Conservez le message intact jusqu’à ce que l’appel renvoie `nil`. Seules la longueur et la position servent à la reprise. Une substitution par un autre message de même longueur passerait inaperçue. [Comparez la reprise sur un flux et sur un transport par paquets](agents/retry.md).
+
+## Transports par paquets
+
+Choisissez `Datagram` pour UDP ou les datagrammes Unix et `SeqPacket` pour un adaptateur SCTP ou WebSocket qui traite des messages entiers. L’interface sous-jacente doit préserver les limites d’un paquet à chaque opération. Les deux modes transmettent les données telles quelles.
+
+- Une lecture qui renvoie `(0, nil)` livre un paquet vide. Un résultat de zéro octet accompagné d’une erreur ne livre aucun paquet. Prévoyez assez de place pour le paquet entier, car le transport risque de supprimer les octets en trop.
+- Si l’écriture renvoie `ErrWouldBlock` ou `ErrMore` sans avoir écrit d’octet, présentez de nouveau le paquet entier, même s’il est vide. Seul `nil` confirme l’écriture d’un paquet vide.
+- Avec l’un ou l’autre signal, `n == len(p) && n > 0` signifie que le paquet a été accepté en entier. Passez au suivant dès que le transport est prêt. Une écriture partielle renvoie `io.ErrShortWrite`. Envoyer le reste créerait un second paquet.
+
+Avec `WithReadLimit(4)`, un tampon de quatre octets peut masquer la perte d’un cinquième octet. Si le transport indique le nombre d’octets copiés, passez à `Read` un tampon de cinq octets. Si l’appel renvoie `(5, ErrTooLong)`, écartez le paquet. La lecture suivante porte sur un nouveau paquet.
+
+## Décodage à partir d’un tampon emprunté
+
+Si vous disposez déjà des octets du flux, utilisez `Decoder`. Chaque appel renvoie au plus un `Chunk` et s’arrête à la fin du message en cours. Le nombre d’octets consommés `n` comprend l’en-tête et les données utiles. Avancez de `n` octets même si le fragment contient moins de données. La boucle affiche le nombre d’octets consommés, les données utiles, `Begin` et `End` à chaque appel.
 
 ```go
+var d framer.Decoder
+for _, input := range [][]byte{{4, 'p', 'i'}, {'n', 'g', 2, 'o', 'k'}} {
+	for len(input) > 0 {
+		n, chunk, err := d.Decode(input)
+		input = input[n:]
+		fmt.Printf("%d %q %t %t\n", n, chunk.Data, chunk.Begin, chunk.End)
+		if err != nil && err != framer.ErrMore {
+			panic(err)
+		}
+	}
+}
+if err := d.Finish(); err != nil {
+	panic(err)
+}
+```
+
+```text
+3 "pi" true false
+2 "ng" false true
+3 "ok" true true
+```
+
+Le premier appel consomme le préfixe de longueur et `"pi"`. Le deuxième consomme uniquement `"ng"` et laisse la trame suivante dans la même tranche d’octets. `Chunk.Length` indique la longueur totale des données utiles du message. `Begin` signale la validation de l’en-tête et `End` accompagné de `nil` marque la fin du message. Les deux indicateurs sont actifs pour un message vide.
+
+- `Chunk.Data` est une vue en lecture seule des données d’entrée. Sa capacité est égale à sa longueur. Gardez les octets d’origine intacts pendant toute la durée d’utilisation de la vue. Le décodeur ne conserve aucune référence au tampon d’entrée. Copiez les données dont vous aurez besoin après sa réutilisation.
+- `ErrMore` indique que le décodeur a consommé des octets d’une trame encore incomplète. Un en-tête partiel peut ne produire aucun fragment. Une entrée vide passée à un décodeur actif entraîne le retour de `ErrWouldBlock`. Reprenez le décodage à l’arrivée de nouveaux octets.
+- À la fin du flux, une fois tous les octets consommés, appelez `Finish`. Une trame incomplète entraîne le retour de `io.ErrUnexpectedEOF`. Après une fin normale, `Decode` renvoie `io.EOF`. Les erreurs persistent jusqu’à l’appel de `Reset`, qui conserve la configuration. Recommencez sur un nouveau flux ou à une limite de trame connue.
+
+Dans cet exemple, si le flux s’arrête après `"pi"`, le décodeur a déjà livré ces deux octets. L’appel à `Finish` renvoie alors `io.ErrUnexpectedEOF`. Si une modification exige un message entier, attendez `End` pour l’appliquer.
+
+## Format des trames
+
+`BinaryStream` utilise l’en-tête le plus court pour `L` octets de données. Par défaut, les longueurs étendues sont codées en ordre big endian. Les deux extrémités doivent convenir de l’ordre des octets.
+
+| Octets de données | En-tête | Taille |
+|---|---|---|
+| 0 ≤ L ≤ 253 | `L` | 1 octet |
+| 254 ≤ L ≤ 65535 | `0xFE` suivi de `L` sous forme d’entier non signé sur 16 bits | 3 octets |
+| 65536 ≤ L < 2⁵⁶ | `0xFF` suivi de `L` sous forme d’entier non signé sur 56 bits | 8 octets |
+
+Pour envoyer l’en-tête et les données à partir de tampons distincts, utilisez `EncodeHeader` qui écrit seulement le préfixe. Avec 300 octets de données, le code affiche `fe012c`.
+
+```go
+payload := make([]byte, 300)
 var header [framer.MaxHeaderSize]byte
 n, err := framer.EncodeHeader(header[:], uint64(len(payload)), nil)
 if err != nil {
-    return err
+	panic(err)
 }
-// Envoyez header[:n] puis payload ; conservez les deux jusqu'à leur libération par l'E/S.
+fmt.Printf("%x\n", header[:n])
 ```
 
-Voir l'[exemple de décodage incrémental](codec_example_test.go).
+Envoyez `header[:n]` puis `payload`. Gardez les deux tampons valides jusqu’à ce que les opérations d’E/S aient fini de les utiliser. En cas d’erreur, le tampon de l’en-tête reste intact. `Decode` et `EncodeHeader` ne réalisent aucune E/S, n’allouent rien sur le tas et ne copient pas les données utiles.
 
-## Options
+Pour vérifier que les deux extrémités utilisent le même ordre des octets, envoyez un message de 300 octets. L’en-tête vaut `fe 01 2c` en big endian et `fe 2c 01` en little endian. Un message court comme `"ping"` a un en-tête d’un seul octet qui ne permet pas de déceler cette différence.
 
-- `WithProtocol(proto Protocol)` : choisir `BinaryStream`, `SeqPacket` ou `Datagram` (variantes lecture/écriture disponibles).
-- Ordre des octets : `WithByteOrder`, ou `WithReadByteOrder` / `WithWriteByteOrder`.
-- `WithReadLimit(n int)` : limite la taille maximale de la charge utile à la lecture ; `Reader.Read` l’applique post-lecture en modes paquet et peut retourner `n > limit` avec `ErrTooLong`.
-- `WithRetryDelay(d time.Duration)` : définit la politique `ErrWouldBlock` sans progrès ; une valeur négative retourne `ErrWouldBlock` immédiatement, zéro cède l’exécution et réessaye, et une valeur positive attend `d` avant de réessayer. Une progression en octets du transport sous-jacent évite cette attente ; une progression limitée à l’en-tête peut encore retourner un compteur de charge utile nul. Options associées : `WithNonblock()` / `WithBlock()`.
+La valeur zéro de `Decoder` utilise l’ordre big endian et la longueur maximale du format, soit 2⁵⁶−1 octets. `NewDecoder(order, limit)` et `EncodeHeader` acceptent uniquement `nil` (big endian), `binary.BigEndian`, `binary.LittleEndian` ou `binary.NativeEndian`. Une limite de zéro sélectionne la longueur maximale du format.
 
-Fonctions utilitaires de transport (préréglages) :
-- `WithReadTCP` / `WithWriteTCP` (`BinaryStream`, BigEndian réseau)
-- `WithReadUDP` / `WithWriteUDP` (`Datagram`, BigEndian)
-- `WithReadWebSocket` / `WithWriteWebSocket` (`SeqPacket`, BigEndian)
-- `WithReadSCTP` / `WithWriteSCTP` (`SeqPacket`, BigEndian)
-- `WithReadUnix` / `WithWriteUnix` (`BinaryStream`, BigEndian)
-- `WithReadUnixPacket` / `WithWriteUnixPacket` (`Datagram`, BigEndian)
-- `WithReadLocal` / `WithWriteLocal` (`BinaryStream`, ordre natif)
+### Un en-tête en deux parties
 
-Voir aussi : GoDoc https://pkg.go.dev/code.hybscloud.com/framer
+Passez par fragments la trame contenant 300 octets de données à un `Decoder` initialisé à sa valeur zéro. Faites-la suivre d’une trame vide. Le décodeur peut annoncer la longueur du message avant de recevoir les données utiles.
 
-## Contrat sémantique
+| Entrée de `Decode` | Octets consommés | Événement | Résultat |
+|---|---|---|---|
+| `fe 01` | 2 | Aucun | `ErrMore` |
+| `2c` | 1 | `Begin`, `Length = 300` | `ErrMore` |
+| 300 octets de données suivis de `00` | 300 | `End` | `nil` |
+| `00` restant | 1 | `Begin`, `End`, `Length = 0` | `nil` |
 
-### Note sur les modes paquet (`SeqPacket` / `Datagram`)
+Avec `NewDecoder(nil, 256)`, le deuxième appel consomme `2c` et renvoie `ErrTooLong` sans émettre `Begin`. Les données du message rejeté suivent toujours l’en-tête. Si vous réinitialisez le décodeur à cet endroit, il interprétera le premier octet de données comme un nouvel en-tête.
 
-- Le mode paquet préserve les frontières du transport et ne découpe pas les paquets.
-- `(0, nil)` d'une source paquet termine un message vide ; zéro octet avec une erreur source ne forme pas de message. Un paquet vide en sortie n'est accepté qu'avec `nil` ; `(0, ErrWouldBlock)` / `(0, ErrMore)` reste en attente.
-- `Reader.Read` applique `WithReadLimit` après une lecture de paquet ; les chemins utilitaires de transfert utilisent un octet sentinelle pour rejeter les paquets surdimensionnés avant de transférer des octets.
-- Les destinations qui préservent les paquets réessaient le paquet entier seulement après `ErrWouldBlock` / `ErrMore` sans progrès ; un paquet non vide entièrement accepté et retourné avec `ErrWouldBlock` ou `ErrMore` n'est pas rejoué, et une écriture partielle de paquet est un échec de frontière et retourne `io.ErrShortWrite`.
-- `Reader.WriteTo` vers un `io.Writer` arbitraire est un transfert d’octets avec reprise par suffixe. Lorsque la destination est un `framer.Writer`, il utilise l’algèbre de destination : les destinations paquet réessaient le paquet entier après zéro progrès, et les destinations flux réessaient la même trame en cours.
-- Si une source paquet retourne `(n > 0, err)`, `Reader.WriteTo` émet le paquet admis avant de reporter `err` ; une suspension côté écriture conserve ce signal de source en attente pendant le réessai.
-- Les compteurs de progrès dépendent de l’opération : `Reader.Read` rapporte les octets copiés dans `p`, `Reader.WriteTo` rapporte les octets écrits vers `dst`, `Writer.ReadFrom` rapporte les octets lus depuis `src` et admis dans l’état du writer, et `Forwarder.ForwardOnce` rapporte le progrès de sa phase courante.
+## Relais de messages
 
-### Discipline de réessai
-
-- `ErrWouldBlock` est une suspension de disponibilité, pas un échec ; les chemins agrégés peuvent retourner un compteur positif si des étapes précédentes de la boucle ont progressé avant la suspension.
-- `ErrMore` conserve une opération active ; ce n'est pas EOF et cela ne garantit pas d'entrée disponible. Traitez la progression puis reprenez selon le contrat de l'opération et le budget de l'appelant.
-- Réessayez `Reader.Read` après un progrès partiel de flux sur le même `Reader` avec le même tampon.
-- Réessayez `Writer.Write` après une suspension BinaryStream sur le même `Writer` avec la même longueur de message ; les octets d’en-tête BinaryStream ne sont pas inclus dans `n`. L'en-tête d'une trame vide peut être écrit avant la suspension ; le réessai termine la même trame sans répéter l'en-tête. En modes paquet, `n == len(p) && n > 0` avec `ErrWouldBlock` ou `ErrMore` signifie que le paquet a été accepté ; ne rejouez pas `p`.
-- Réessayez `Reader.WriteTo` sur le même `Reader` et la même destination, `Writer.ReadFrom` sur le même `Writer`, et `Forwarder.ForwardOnce` sur le même `Forwarder`.
-
-### Contrat de performance
-
-- Les chemins critiques minimisent les vérifications à l’exécution pour garder un débit stable.
-- L’appelant est responsable des options et tampons valides, ainsi que du réessai propre à chaque opération après `ErrWouldBlock` ou `ErrMore`.
-
-### Taxonomie des erreurs
-
-| Error | Signification | Action appelant |
-|-------|---------------|-----------------|
-| `nil` | Opération complétée avec succès | Continuer ; n indique la progression de cet appel |
-| `io.EOF` | Fin de flux (plus de messages) | Arrêter la lecture ; terminaison normale |
-| `io.ErrUnexpectedEOF` | Fin de flux au milieu d’un message (en-tête ou charge utile incomplète) | Traiter comme fatal ; corruption ou déconnexion |
-| `io.ErrShortBuffer` | Tampon destination trop petit pour la charge utile | Réessayer avec un tampon plus grand |
-| `io.ErrShortWrite` | Le Writer destination a accepté moins d’octets que fourni | Réessayer ou traiter comme fatal selon le contexte |
-| `io.ErrNoProgress` | Le Reader de flux ou la source générique de ReadFrom a retourné `(0, nil)` avec un tampon non vide | Arrêter ou déléguer la reprise à l'appelant ; framer ne scrute pas sans progrès |
-| `framer.ErrWouldBlock` | Pas de progrès possible maintenant sans attendre | Réessayer plus tard (après poll/event) ; `n` peut être >0 |
-| `framer.ErrMore` | La même opération a encore du progrès à livrer, distincte d’EOF et d’une suspension de disponibilité | Traiter la progression ; reprendre selon le contrat d'entrée et d'ordonnancement |
-| `framer.ErrTooLong` | Message dépasse une limite configurée, un plafond de transfert ou une borne du format sur le fil | Rejeter ; possiblement fatal |
-| `framer.ErrInvalidArgument` | Reader/Writer nil ou config invalide | Corriger la configuration |
-
-### Tables de résultats
-
-Les compteurs Reader/Writer ci-dessous concernent chaque appel, pas la longueur cumulée du message. Additionnez-les entre les reprises ; nil peut terminer une progression antérieure avec `n == 0`.
-
-**`Reader.Read(p []byte) (n int, err error)`** (mode BinaryStream)
-
-| Condition | n | err |
-|----------|---|-----|
-| Message complet livré | octets de charge utile copiés dans cet appel ; 0 possible | `nil` |
-| `len(p) < longueur de charge utile` | 0 | `io.ErrShortBuffer` |
-| La charge utile dépasse ReadLimit | 0 | `ErrTooLong` |
-| Le sous-jacent retourne `ErrWouldBlock` | octets de charge utile copiés dans cet appel ; 0 possible | `ErrWouldBlock` |
-| Sous-jacent retourne more | octets de charge utile copiés dans cet appel ; 0 possible | `ErrMore` |
-| EOF à la frontière de message | 0 | `io.EOF` |
-| EOF au milieu de l’en-tête ou de la charge utile | octets de charge utile copiés dans cet appel ; 0 possible | `io.ErrUnexpectedEOF` |
-
-**`Writer.Write(p []byte) (n int, err error)`** (mode BinaryStream)
-
-| Condition | n | err |
-|----------|---|-----|
-| Message encadré émis complètement | octets de charge utile acceptés dans cet appel ; 0 possible | `nil` |
-| La charge utile dépasse le maximum (2^56-1) | 0 | `ErrTooLong` |
-| Le sous-jacent retourne `ErrWouldBlock` | octets de charge utile acceptés dans cet appel ; 0 possible | `ErrWouldBlock` |
-| Sous-jacent retourne more | octets de charge utile acceptés dans cet appel ; 0 possible | `ErrMore` |
-
-**`Reader.WriteTo(dst io.Writer) (n int64, err error)`**
-
-| Condition | n | err |
-|----------|---|-----|
-| Transfert jusqu’à EOF | total des octets de charge utile | `nil` |
-| Le Reader sous-jacent retourne `ErrWouldBlock` | octets de charge utile écrits | `ErrWouldBlock` |
-| Reader sous-jacent retourne more | octets de charge utile écrits | `ErrMore` |
-| `dst` retourne `ErrWouldBlock` | octets de charge utile écrits | `ErrWouldBlock` |
-| Source paquet dépasse ReadLimit avant transfert | octets déjà écrits avant ce paquet | `ErrTooLong` |
-| Message dépasse le tampon interne (64KiB par défaut) | octets jusqu’ici | `ErrTooLong` |
-| Fin de flux au milieu d’un message | octets jusqu’ici | `io.ErrUnexpectedEOF` |
-
-**`Writer.ReadFrom(src io.Reader) (n int64, err error)`**
-
-| Condition | n | err |
-|----------|---|-----|
-| Chunks encodés jusqu’à src EOF | total des octets lus depuis `src` | `nil` |
-| `src` retourne `(0, nil)` | octets déjà admis dans cet appel | `io.ErrNoProgress` |
-| `src` retourne `ErrWouldBlock` | octets lus depuis `src` avant le signal | `ErrWouldBlock` |
-| `src` retourne more | octets lus depuis `src` avant le signal | `ErrMore` |
-| Le Writer sous-jacent retourne `ErrWouldBlock` | octets lus depuis `src` et admis avant la suspension ; 0 lors d’une reprise seulement côté écriture | `ErrWouldBlock` |
-| Writer sous-jacent retourne more | octets lus depuis `src` et admis avant la suspension ; 0 lors d’une reprise seulement côté écriture | `ErrMore` |
-
-**`Forwarder.ForwardOnce() (n int, err error)`**
-
-| Condition | n | err |
-|----------|---|-----|
-| Un message relayé complètement | octets de charge utile acceptés dans cet appel ; 0 possible | `nil` |
-| Source paquet retourne `(n > 0, io.EOF)` | octets de charge utile acceptés dans cet appel ; 0 possible | `nil` (prochain appel : `io.EOF`) |
-| Plus de messages | 0 | `io.EOF` |
-| La source retourne `ErrWouldBlock` | octets lus si aucun paquet n'a été émis ; une source paquet avec `n > 0` est émise d'abord et retourne les octets de charge utile (phase écriture) | `ErrWouldBlock` |
-| La source retourne more | octets lus si aucun paquet n'a été émis ; une source paquet avec `n > 0` est émise d'abord et retourne les octets de charge utile (phase écriture) | `ErrMore` |
-| Would-block en phase écriture | octets écrits dans cet appel | `ErrWouldBlock` |
-| More en phase écriture | octets écrits dans cet appel | `ErrMore` |
-| Message de flux ou capacité de lecture de paquet requise dépasse le tampon interne | 0 | `io.ErrShortBuffer` |
-| Paquet dépasse ReadLimit/plafond de transfert paquet par défaut avant transfert | octets lus depuis le paquet, non transférés | `ErrTooLong` |
-| Fin de flux au milieu d’un message | octets jusqu’ici | `io.ErrUnexpectedEOF` |
-
-### Classification des opérations
-
-| Opération | Comportement frontière | Cas d’usage |
-|----------|-------------------------|------------|
-| `Reader.Read` | **Préserve les messages** : une opération terminée correspond à un message ; des reprises peuvent être nécessaires | Traitement applicatif par message |
-| `Writer.Write` | **Préserve les messages** : une opération terminée correspond à un message ; des reprises peuvent être nécessaires | Envoi applicatif par message |
-| `Reader.WriteTo` | **Transfert d’octets** vers les destinations arbitraires ; les destinations `framer` connues préservent la loi de réessai paquet/trame | Transfert efficace avec reprise par suffixe |
-| `Writer.ReadFrom` | **Découpage en blocs** : chaque bloc de `src` devient un message ; la sortie paquet réessaie le paquet entier seulement après zéro progrès | Encodage efficace ; ne préserve PAS les frontières amont |
-| `Forwarder.ForwardOnce` | **Relais préservant les frontières** : décoder un, ré-encoder un | Proxy conscient des messages |
-
-### Politique de blocage
-
-Par défaut, framer est **non bloquant** (`WithNonblock()`) : retourne `ErrWouldBlock` immédiatement.
-
-- `WithBlock()` ou `WithRetryDelay(0)` : cède l’exécution (`runtime.Gosched`) et réessaye sur `ErrWouldBlock` sans progrès
-- `WithRetryDelay(d > 0)` : attend `d` et réessaye sur `ErrWouldBlock` sans progrès
-- `RetryDelay` négatif (par défaut) : retourne immédiatement `ErrWouldBlock` sans progrès
-- La politique n’attend pas sur un résultat `ErrWouldBlock` sous-jacent accompagné d’une progression positive en octets. Les compteurs publics suivent le contrat de chaque opération ; une progression limitée à l’en-tête peut retourner zéro. Reprenez la même opération comme indiqué ci-dessus.
-
-`WithNonblock()` désactive les reprises would-block de framer. Il ne transforme pas un transport bloquant en transport non bloquant.
-
-`framer` utilise les signaux de contrôle de flux de `code.hybscloud.com/iox`. `ErrWouldBlock` et `ErrMore` sont des alias de `iox`, permettant l’intégration directe avec d’autres composants compatibles `iox` (`iofd`, `takt`).
-
-## Chemins rapides
-
-`framer` implémente les chemins rapides de la bibliothèque standard pour interopérer avec des moteurs type `io.Copy` et `iox.CopyPolicy` :
-
-- `(*Reader).WriteTo(io.Writer)` : transfère efficacement les charges utiles vers `dst`.
-  - Stream (`BinaryStream`) : traite un message à la fois et écrit uniquement les octets de charge utile. Si `ReadLimit == 0`, un plafond conservateur (64KiB) est utilisé ; au-delà, `framer.ErrTooLong`.
-  - Packet (`SeqPacket`/`Datagram`) : transfert d’octets en passage direct ; les lectures avec capacité sentinelle rejettent les paquets surdimensionnés avant transfert, et `n` compte les octets écrits vers `dst`.
-  - Les erreurs côté écriture `framer.ErrWouldBlock` et `framer.ErrMore` sont propagées telles quelles, avec un compteur reflétant les octets écrits ; les erreurs de source paquet retournées avec des octets sont reportées après l’émission du paquet admis.
-
-- `(*Writer).ReadFrom(io.Reader)` : découpage en blocs vers messages ; chaque bloc non vide lu depuis `src` est encodé comme un message et écrit via `w.Write`.
-  - Efficace mais ne préserve pas les frontières applicatives de `src`.
-  - La sortie paquet émet chaque bloc comme un paquet ; elle ne détermine pas le protocole d'entrée. Une source retournant `(0, nil)` entraîne immédiatement `io.ErrNoProgress`, sans émission de message vide.
-  - `framer.ErrWouldBlock` et `framer.ErrMore` sont propagées telles quelles ; `n` compte les octets lus depuis `src` et admis dans l’état du writer.
-
-Recommandation : dans les boucles non bloquantes, préférez `iox.CopyPolicy` avec une politique de réessai (ex. `PolicyRetry`) pour traiter explicitement `ErrWouldBlock` / `ErrMore`.
-
-**Zéro allocation en régime établi** : après l’allocation initiale du tampon, les chemins `Forwarder` et `WriteTo` réutilisent les tampons internes. Aucune allocation sur le tas ne se produit par message en régime établi.
-
-**Note sur la récupération des écritures partielles :** Lors de l'utilisation de `iox.Copy` avec des destinations non bloquantes, des écritures partielles peuvent survenir. Si la source n'implémente pas `io.Seeker`, `iox.Copy` retourne `iox.ErrNoSeeker` pour éviter une perte silencieuse de données. Pour les sources non repositionnables (ex. sockets réseau), utilisez `iox.CopyPolicy` avec `PolicyRetry` pour les erreurs sémantiques côté écriture, afin de garantir que tous les octets lus soient écrits avant le retour.
-
-Le [guide de mesure des performances](BENCHMARKS.md) explique comment mesurer le nombre de trames par seconde, le débit utile et les allocations mémoire avec un ou plusieurs pairs.
-
-## Relais
-
-- Proxy au niveau du fil (moteurs d’octets) : utilisez `iox.CopyPolicy` et les chemins rapides (`WriterTo`/`ReaderFrom`) lorsque le transfert au niveau des octets suffit et que les frontières de niveau supérieur n’ont pas besoin d’être préservées.
-- Relais message (préserve les frontières) : utilisez `framer.NewForwarder(dst, src, ...)` et appelez `ForwardOnce()` dans votre boucle de scrutation. Décode exactement un message depuis `src` et le ré-encode comme exactement un message vers `dst`.
-  - Non bloquant : réessayez avec la même instance après `framer.ErrWouldBlock` ou `framer.ErrMore` ; une source paquet avec `(n > 0, err)` est émise avant de reporter le signal de source, et une suspension côté écriture conserve ce signal pour le réessai ultérieur sur le même `Forwarder`.
-  - Limites : `io.ErrShortBuffer` si le tampon interne est insuffisant pour un message de flux ou la capacité de lecture de paquet requise ; `framer.ErrTooLong` si un paquet dépasse `WithReadLimit` ou le plafond de transfert de paquet par défaut avant transfert.
-  - Zéro allocation en régime établi après construction ; tampon interne réutilisé.
-
-Exemple de relais message :
+Utilisez `NewForwarder(dst, src, ...)` pour lire un message entier et l’écrire au format de la destination. Créez le relais une seule fois.
 
 ```go
-fwd := framer.NewForwarder(dst, src, framer.WithReadTCP(), framer.WithWriteTCP())
+src := strings.NewReader("\x04ping\x02ok")
+var dst bytes.Buffer
+fwd := framer.NewForwarder(&dst, src, framer.WithReadTCP(), framer.WithWriteTCP())
 ```
 
-Construisez le relais une seule fois. Chaque traitement ultérieur utilise la même instance et rend le signal de contrôle à l'appelant :
+À chaque tentative, appelez `ForwardOnce` sur le même relais.
 
 ```go
-_, err := fwd.ForwardOnce()
+n, err := fwd.ForwardOnce()
+fmt.Printf("%d %q\n", n, dst.Bytes())
 return err
 ```
 
+Le premier appel affiche `4 "\x04ping"` et renvoie `nil`. Le deuxième ajoute la trame de `"ok"`. L’appel suivant renvoie `io.EOF`. Si l’appel s’interrompt pendant la lecture, `n` compte les octets de données lus pendant cet appel. Dès que l’écriture commence, `n` compte les octets écrits. Additionner les décomptes des deux phases risquerait de compter certains octets deux fois.
+
+Les deux extrémités peuvent utiliser des transports différents. Pour relayer ce flux vers un socket UDP connecté, passez ce socket comme `dst` et remplacez `WithWriteTCP()` par `WithWriteUDP()`. Vous obtenez deux datagrammes distincts contenant `"ping"` et `"ok"`. Passez directement les extrémités du transport au relais pour que lui seul gère les trames.
+
+## Transferts
+
+`NewReader` et `NewWriter` renvoient des interfaces standard de Go. Leurs types concrets implémentent [`io.WriterTo` et `io.ReaderFrom`](https://pkg.go.dev/code.hybscloud.com/framer) pour transférer plusieurs messages. Les deux méthodes considèrent la fin de la source comme un succès. Après l’un ou l’autre signal de contrôle, reprenez la même méthode avec la même source et la même destination.
+
+| Méthode | Données transférées | Décompte par appel |
+|---|---|---|
+| `Reader.WriteTo(dst)` | Pour un `io.Writer` ordinaire, concatène les données utiles et reprend au premier octet restant à écrire. Une destination de type `*framer.Writer` ou `*framer.ReadWriter` conserve les messages, y compris les messages vides, et applique ses propres règles de reprise. | Octets de données utiles écrits dans `dst` |
+| `Writer.ReadFrom(src)` | Chaque lecture non vide de la source produit un message. La taille des lectures détermine les limites des messages, même en sortie par paquets. | Octets de la source acceptés en écriture. Le décompte vaut zéro si l’appel écrit seulement les données déjà en attente. |
+
+Si la source fournit `"pi"` et `"ng"` en deux lectures, `Writer.ReadFrom` produit deux messages. Si ces octets forment un seul message, passez `"ping"` en entier à `Write` ou utilisez `ForwardOnce` si la source fournit déjà des trames.
+
+### Préserver les messages vides avec `io.Copy`
+
+Copiez deux fois les trois mêmes messages, d’abord vers un tampon ordinaire, puis vers une destination qui écrit des trames. Le deuxième message est vide.
+
+```go
+const input = "\x04ping\x00\x02ok"
+var plain, framed bytes.Buffer
+
+n, err := io.Copy(&plain, framer.NewReader(strings.NewReader(input)))
+if err != nil {
+	panic(err)
+}
+fmt.Printf("%d %q\n", n, plain.Bytes())
+
+dst := framer.NewWriter(&framed)
+n, err = io.Copy(dst, framer.NewReader(strings.NewReader(input)))
+if err != nil {
+	panic(err)
+}
+fmt.Printf("%d %q\n", n, framed.Bytes())
+```
+
+```text
+6 "pingok"
+6 "\x04ping\x00\x02ok"
+```
+
+Les deux appels comptent six octets de données utiles. Le premier résultat ne garde aucune trace du message vide. Dans le second, `\x00` marque sa place entre les deux autres trames. Passez `dst` directement. Si une couche intermédiaire masque le type concret `*framer.Writer`, `WriteTo` traite la destination comme un simple flux d’octets.
+
+### Reprendre un transfert
+
+Si un paquet arrive avec des données et une erreur, `WriteTo` et `ForwardOnce` transmettent le paquet accepté avant de signaler l’erreur de la source, même si l’écriture s’interrompt entre-temps. `ReadFrom` procède de même avec les blocs acceptés. Si le dernier paquet arrive avec `io.EOF`, `ForwardOnce` termine le transfert avec succès et signale la fin du flux à l’appel suivant.
+
+`io.Copy` et `iox.CopyPolicy` donnent la priorité à `WriteTo` de la source sur `ReadFrom` de la destination. La méthode retenue se charge de conserver les données en attente. Dans la boucle générique de copie d’octets, le renvoi d’un signal de contrôle après une écriture partielle peut provoquer `iox.ErrNoSeeker` si la source ne permet pas de revenir en arrière. Pour conserver les octets restant à écrire, utilisez `iox.CopyPolicy` dès le départ avec une politique qui renvoie `iox.PolicyRetry` pour les signaux d’écriture.
+
+## Limites et erreurs
+
+`WithReadLimit(n)` fixe une limite en octets pour les données utiles lorsque `n` est positif. Sur un flux, le lecteur vérifie la longueur annoncée avant de lire les données. Pour un paquet, la vérification a lieu après réception. `Read` peut donc renvoyer une valeur de `n` supérieure à la limite avec `ErrTooLong`.
+
+`WriteTo` et `ForwardOnce` utilisent un tampon de 64 Kio par défaut ou de la taille indiquée par la limite configurée. Pour les paquets, un octet supplémentaire permet de détecter un dépassement avant toute écriture. `WriteTo` exclut les octets rejetés de son décompte. `ForwardOnce` peut les inclure dans le nombre d’octets lus.
+
+| Résultat | Signification et suite à donner |
+|---|---|
+| `io.EOF` / `io.ErrUnexpectedEOF` | Une fin de flux entre deux trames est normale. Si elle survient au milieu de l’en-tête ou des données, la trame est tronquée. |
+| `io.ErrShortBuffer` | Sur un flux, rappelez `Read` sur le même lecteur avec un tampon plus grand. Pour `ForwardOnce`, le tampon du relais est trop petit. Fixez sa taille avant la lecture de l’en-tête. |
+| `io.ErrShortWrite` | Vérifiez si un paquet a été écrit partiellement, si la longueur du message a changé à la reprise sur un flux ou si le nombre d’octets écrits est invalide. |
+| `io.ErrNoProgress` | Une lecture de flux dans un tampon non vide ou une source générique de `ReadFrom` a renvoyé `(0, nil)`. Vérifiez la source avant de réessayer. |
+| `ErrTooLong` | Rejetez le message. Il dépasse la limite configurée, la longueur maximale du format ou la limite par défaut de `WriteTo` ou du relais de paquets. |
+| `ErrInvalidArgument` | Vérifiez la source ou la destination, l’ordre des octets du codec et la limite du décodeur. |
+
+## Options
+
+`WithProtocol` et `WithByteOrder` s’appliquent aux deux sens. Pour configurer un seul sens, utilisez `WithReadProtocol`, `WithWriteProtocol`, `WithReadByteOrder` ou `WithWriteByteOrder`. La dernière option qui modifie un champ l’emporte.
+
+| Transport | Options de lecture et d’écriture | Mode |
+|---|---|---|
+| TCP ou flux Unix | `WithReadTCP` / `WithWriteTCP`, `WithReadUnix` / `WithWriteUnix` | `BinaryStream`, big endian |
+| Flux local | `WithReadLocal` / `WithWriteLocal` | `BinaryStream`, ordre natif des octets |
+| UDP ou socket Unix par paquets | `WithReadUDP` / `WithWriteUDP`, `WithReadUnixPacket` / `WithWriteUnixPacket` | `Datagram` |
+| WebSocket ou SCTP | `WithReadWebSocket` / `WithWriteWebSocket`, `WithReadSCTP` / `WithWriteSCTP` | `SeqPacket` |
+
+Avec la politique par défaut, `WithNonblock()`, l’opération renvoie immédiatement `ErrWouldBlock`. Le transport sous-jacent peut toujours bloquer. S’il renvoie `ErrWouldBlock` sans transférer d’octet, `WithBlock()` ou `WithRetryDelay(0)` cède la main avant de réessayer. Un délai positif impose une attente avant le nouvel essai et un délai négatif rend la main immédiatement. Tout octet transféré dispense de cette attente, même si seul l’en-tête a progressé et que le nombre d’octets de données reste nul.
+
+`WriteTo`, `ReadFrom` et `ForwardOnce` réutilisent leurs tampons. Une fois ceux-ci alloués, le traitement de chaque message ne nécessite aucune allocation sur le tas. Le [guide des mesures de performance](BENCHMARKS.md) explique comment mesurer le nombre de messages traités, le débit de données utiles et les allocations.
+
+## Portabilité
+
+Pour échanger des messages entre machines ou les enregistrer dans des fichiers, convenez d’un ordre des octets fixe. Le format big endian par défaut convient aux échanges entre architectures différentes. Réservez `WithReadLocal()` et `WithWriteLocal()` aux cas où les deux extrémités utilisent le même ordre natif des octets.
+
+Le [workflow de CI](.github/workflows/ci.yml) exécute les tests sous Linux, macOS et Windows et effectue une compilation croisée des tests pour d’autres architectures Linux.
+
 ## Licence
 
-MIT — voir [LICENSE](LICENSE).
+MIT · [LICENSE](LICENSE)
 
 ©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
